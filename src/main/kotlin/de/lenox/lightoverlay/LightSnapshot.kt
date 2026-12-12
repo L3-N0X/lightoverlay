@@ -23,7 +23,10 @@ class LightSnapshot private constructor(
     /** Light dampening per cell: 0 for air, 15 for opaque blocks. */
     private val dampening = ByteArray(cellCount)
 
-    /** Block light of floor cells, -1 for every other cell. */
+    /**
+     * Block light of floor cells (bits 0..3), with [PLACEABLE_FLAG] set if a torch can actually be placed there
+     * (air or replaceable block). -1 for every non-floor cell.
+     */
     private val floorLight = ByteArray(cellCount).also { it.fill(-1) }
 
     /** Positions ([BlockPos.asLong]) of all torches in the box. */
@@ -45,8 +48,17 @@ class LightSnapshot private constructor(
 
     fun isFloor(cell: Int): Boolean = floorLight[cell] >= 0
 
+    /** Whether [cell] is a floor cell where a torch can be placed (air or replaceable, not e.g. a rail or button). */
+    fun canPlaceTorch(cell: Int): Boolean = floorLight[cell] >= PLACEABLE_FLAG
+
     /** Block light of a floor cell. */
-    fun blockLight(cell: Int): Int = floorLight[cell].toInt()
+    fun blockLight(cell: Int): Int = floorLight[cell].toInt() and LIGHT_MASK
+
+    /** Light dampening of a cell (0 for air, 15 for opaque). */
+    fun dampening(cell: Int): Int = dampening[cell].toInt()
+
+    /** Whether [cell] blocks light completely. */
+    fun isOpaque(cell: Int): Boolean = dampening[cell] >= OPAQUE
 
     /** Whether [other] covers the same box with the same blocks and light. */
     fun sameAs(other: LightSnapshot?): Boolean =
@@ -118,24 +130,29 @@ class LightSnapshot private constructor(
             for (i in 0 until touchedCount) level[touched[i]] = 0
             touchedCount = 0
 
+            val stopLight = maxOf(minLight, 1)
+            if (emission < stopLight) return
             set(start, emission)
-            for (light in emission downTo maxOf(minLight, 1)) {
+            for (light in emission downTo stopLight) {
                 val bucket = buckets[light]
+                val count = bucketSizes[light]
                 // Neighbours only ever go into lower buckets, so this one doesn't grow while it is walked.
-                for (k in 0 until bucketSizes[light]) {
+                for (k in 0 until count) {
                     val cell = bucket[k]
                     if (level[cell].toInt() != light) continue
                     visit(cell, light)
+                    // Cells at the minimum light level cannot illuminate any neighbour further.
+                    if (light == stopLight) continue
 
                     val y = cell % sizeY
                     val z = cell % strideX / sizeY
                     val x = cell / strideX
-                    if (x > 0) relax(cell - strideX, light, minLight)
-                    if (x < sizeX - 1) relax(cell + strideX, light, minLight)
-                    if (z > 0) relax(cell - sizeY, light, minLight)
-                    if (z < sizeZ - 1) relax(cell + sizeY, light, minLight)
-                    if (y > 0) relax(cell - 1, light, minLight)
-                    if (y < sizeY - 1) relax(cell + 1, light, minLight)
+                    if (x > 0) relax(cell - strideX, light, stopLight)
+                    if (x < sizeX - 1) relax(cell + strideX, light, stopLight)
+                    if (z > 0) relax(cell - sizeY, light, stopLight)
+                    if (z < sizeZ - 1) relax(cell + sizeY, light, stopLight)
+                    if (y > 0) relax(cell - 1, light, stopLight)
+                    if (y < sizeY - 1) relax(cell + 1, light, stopLight)
                 }
                 bucketSizes[light] = 0
             }
@@ -163,6 +180,8 @@ class LightSnapshot private constructor(
     companion object {
         const val UNREACHABLE = Int.MAX_VALUE
         private const val OPAQUE: Byte = 15
+        private const val PLACEABLE_FLAG: Byte = 32
+        private const val LIGHT_MASK = 0x0F
 
         /** Copies the box from [minX], [minY], [minZ] to [maxX], [maxY], [maxZ] (inclusive), clamped to the build height. */
         fun take(level: Level, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int): LightSnapshot {
@@ -177,25 +196,52 @@ class LightSnapshot private constructor(
     private fun fill(level: Level) {
         val pos = BlockPos.MutableBlockPos()
         val torchList = ArrayList<Long>()
-        for (x in minX..maxX) {
-            for (z in minZ..maxZ) {
-                val chunk = level.getChunk(x shr 4, z shr 4)
-                pos.set(x, minY - 1, z)
-                var floorBelow = chunk.getBlockState(pos).isFaceSturdy(level, pos, Direction.UP)
-                for (y in minY..maxY) {
-                    pos.set(x, y, z)
-                    val state = chunk.getBlockState(pos)
-                    val cell = index(x, y, z)
-                    //? if >=26.1 {
-                    /*dampening[cell] = state.lightDampening.toByte()
-                    *///?} else {
-                    dampening[cell] = state.lightBlock.toByte()
-                    //?}
-                    if (floorBelow && state.getCollisionShape(level, pos).isEmpty && state.fluidState.isEmpty) {
-                        floorLight[cell] = level.getBrightness(LightLayer.BLOCK, pos).toByte()
+        val chunkSource = level.chunkSource
+        val minChunkX = minX shr 4
+        val maxChunkX = maxX shr 4
+        val minChunkZ = minZ shr 4
+        val maxChunkZ = maxZ shr 4
+
+        for (cx in minChunkX..maxChunkX) {
+            val startX = maxOf(minX, cx shl 4)
+            val endX = minOf(maxX, (cx shl 4) + 15)
+            for (cz in minChunkZ..maxChunkZ) {
+                val chunk = chunkSource.getChunkNow(cx, cz) ?: continue
+                val startZ = maxOf(minZ, cz shl 4)
+                val endZ = minOf(maxZ, (cz shl 4) + 15)
+                for (x in startX..endX) {
+                    val baseX = (x - minX) * strideX
+                    for (z in startZ..endZ) {
+                        val baseXZ = baseX + (z - minZ) * sizeY
+                        pos.set(x, minY - 1, z)
+                        val belowState = chunk.getBlockState(pos)
+                        var floorBelow = !belowState.isAir && belowState.isFaceSturdy(level, pos, Direction.UP)
+                        for (y in minY..maxY) {
+                            pos.set(x, y, z)
+                            val state = chunk.getBlockState(pos)
+                            val cell = baseXZ + (y - minY)
+                            if (state.isAir) {
+                                // Air has dampening 0 (already initialized), is non-solid, and can hold a torch.
+                                if (floorBelow) {
+                                    floorLight[cell] = (level.getBrightness(LightLayer.BLOCK, pos) or PLACEABLE_FLAG.toInt()).toByte()
+                                }
+                                floorBelow = false
+                                continue
+                            }
+                            //? if >=26.1 {
+                            /*dampening[cell] = state.lightDampening.toByte()
+                            *///?} else {
+                            dampening[cell] = state.lightBlock.toByte()
+                            //?}
+                            if (floorBelow && state.getCollisionShape(level, pos).isEmpty && state.fluidState.isEmpty) {
+                                val light = level.getBrightness(LightLayer.BLOCK, pos)
+                                val flags = if (state.canBeReplaced()) PLACEABLE_FLAG.toInt() else 0
+                                floorLight[cell] = (light or flags).toByte()
+                            }
+                            if (state.block is BaseTorchBlock) torchList.add(pos.asLong())
+                            floorBelow = state.isFaceSturdy(level, pos, Direction.UP)
+                        }
                     }
-                    if (state.block is BaseTorchBlock) torchList.add(pos.asLong())
-                    floorBelow = state.isFaceSturdy(level, pos, Direction.UP)
                 }
             }
         }
