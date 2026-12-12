@@ -167,7 +167,7 @@ object LightOverlayConfig {
             warningColor = data.warningColor
             dangerColor = data.dangerColor
             torchHelperMode = data.torchHelperMode ?: TorchHelperMode.SMART
-            suggestionCount = data.suggestionCount.coerceIn(1, 8)
+            suggestionCount = data.suggestionCount.coerceIn(1, 16)
             lookAhead = data.lookAhead.coerceIn(0, 16)
             minLightLevel = data.minLightLevel.coerceIn(1, 15)
             showCoveragePreview = data.showCoveragePreview

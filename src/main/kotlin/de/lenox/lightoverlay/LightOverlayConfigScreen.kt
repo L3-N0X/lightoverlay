@@ -153,7 +153,7 @@ object LightOverlayConfigScreen {
                                 .name(tr("suggestion_count"))
                                 .description(desc("suggestion_count"))
                                 .binding(3, { LightOverlayConfig.suggestionCount }, { LightOverlayConfig.suggestionCount = it })
-                                .controller { IntegerSliderControllerBuilder.create(it).range(1, 8).step(1) }
+                                .controller { IntegerSliderControllerBuilder.create(it).range(1, 16).step(1) }
                                 .build()
                         )
                         .option(
