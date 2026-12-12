@@ -47,7 +47,8 @@ object TorchPlanner {
         GRID_DONE
     }
 
-    class Spot(val x: Int, val y: Int, val z: Int, val kind: SpotKind)
+    /** @param filler an extra grid torch for floor the rows miss, see [AdaptiveRows]; placing it doesn't move the grid */
+    class Spot(val x: Int, val y: Int, val z: Int, val kind: SpotKind, val filler: Boolean = false)
 
     /** @param preview positions ([BlockPos.asLong]) of the dark floor the next torch would light up */
     class Plan(val spots: List<Spot>, val preview: LongArray) {
@@ -280,14 +281,16 @@ object TorchPlanner {
 
     /**
      * Remembers the torches in [snapshot]. A torch that wasn't there in the previous snapshot, although its position
-     * was inside it, has just been placed (or lit up by a neighbour) and becomes the [newestTorch].
+     * was inside it, has just been placed (or lit up by a neighbour) and becomes the [newestTorch]. Torches placed on
+     * [Spot.filler] spots don't, they only fill a gap and the grid stays where it is.
      */
     private fun trackTorches(snapshot: LightSnapshot, playerX: Double, playerZ: Double) {
         val previous = knownTorches
         val bounds = lastSnapshot
         if (previous != null && bounds != null) {
+            val fillers = plan.spots.filter { it.filler }.mapTo(HashSet()) { BlockPos.asLong(it.x, it.y, it.z) }
             snapshot.torches
-                .filter { it !in previous && bounds.contains(BlockPos.getX(it), BlockPos.getY(it), BlockPos.getZ(it)) }
+                .filter { it !in previous && it !in fillers && bounds.contains(BlockPos.getX(it), BlockPos.getY(it), BlockPos.getZ(it)) }
                 .minByOrNull { horizontalDistanceSq(it, playerX, playerZ) }
                 ?.let { newestTorch = BlockPos.of(it) }
         }
@@ -564,8 +567,10 @@ object TorchPlanner {
 
     private fun planGrid(snapshot: LightSnapshot, request: Request, targets: Targets, spreader: LightSnapshot.Spreader): Plan {
         val playerY = floor(request.playerY).toInt()
+        var fillers = emptySet<Int>()
         val cells = if (request.adaptive) {
-            AdaptiveRows(snapshot, request, spreader, playerY).cells()
+            val rows = AdaptiveRows(snapshot, request, spreader, playerY)
+            rows.cells().also { fillers = rows.fillers }
         } else {
             latticeCells(snapshot, request, playerY)
         }
@@ -585,7 +590,9 @@ object TorchPlanner {
         }
 
         val next = gridSpots.filter { it.kind == SpotKind.SUGGESTED }.minByOrNull { it.distance }
-        val spots = gridSpots.map { spot(snapshot, it.cell, if (it === next) SpotKind.NEXT else it.kind) }
+        val spots = gridSpots.map {
+            spot(snapshot, it.cell, if (it === next) SpotKind.NEXT else it.kind, it.cell in fillers)
+        }
         return Plan(spots, if (next == null) LongArray(0) else preview(snapshot, targets, next.covers))
     }
 
@@ -630,13 +637,17 @@ object TorchPlanner {
      * [GridPattern.STAGGERED] with the gaps along each row fitted to the terrain. The rows stay where the lattice
      * has them, [Request.reach] apart. Along a row, each torch goes as far from the previous one as the regular gap
      * (twice the reach) allows while the floor in between, and between this row and the one laid out before it, still
-     * gets light; on uneven ground light loses levels climbing up and down, so the gap shrinks there, down to the reach.
-     * Rows are laid out from the anchor's row outwards, each against the one before, starting at a lattice point, so
-     * flat ground comes out as the regular lattice.
+     * gets light; on uneven ground light loses levels climbing up and down, so the gap shrinks there. Rows are laid
+     * out from the anchor's row outwards, each against the one before, starting halfway between two torches of that
+     * row, so flat ground comes out as the regular lattice.
+     *
+     * The layout works with the world as it is: floor that is already lit doesn't need light, and torches already
+     * standing on a row line are where the row goes on from, so placing the suggested torches doesn't move the rest.
+     * Dark floor the rows still miss (behind a ledge, in a hole) gets extra torches, on a row line where one can
+     * light it, otherwise anywhere ([fillers]).
      *
      * The floor is a heightmap: per column the floor closest to the player's height, the same one the spots stand on.
-     * The light of torches in the snapshot is simulated, torches beyond it are taken to stand on flat ground. Floor no
-     * torch in reach could light (a tree top, a deep hole) doesn't count.
+     * The light of torches in the snapshot is simulated, torches beyond it are taken to stand on flat ground.
      */
     private class AdaptiveRows(
         private val snapshot: LightSnapshot,
@@ -646,6 +657,10 @@ object TorchPlanner {
     ) {
         private val reach = request.reach
         private val sizeZ = snapshot.sizeZ
+        private val anchorX = request.anchor.first
+        private val anchorZ = request.anchor.second
+        private val scanX = request.centerX - request.radius..request.centerX + request.radius
+        private val scanZ = request.centerZ - request.radius..request.centerZ + request.radius
 
         /** Floor cell per column, -1 if there is none. Columns are numbered like the snapshot's (x * sizeZ + z). */
         private val heightmap = IntArray(snapshot.sizeX * sizeZ) { column ->
@@ -655,8 +670,24 @@ object TorchPlanner {
             )
         }
 
-        /** Columns whose floor a torch at (x, z) lights up, keyed by [key]. */
-        private val litCache = HashMap<Long, IntArray>()
+        /** Light the rows bring the floor to, including the [LightOverlayConfig.gridMargin]. */
+        private val rowLight = request.emission - reach
+
+        /** Columns whose floor is below [rowLight] and, while locked, inside the spawn shell. The rows light these. */
+        private val needsLight = needing(rowLight)
+
+        /** Columns whose floor is dark (below [Request.minLight]). The ones the rows miss get extra torches. */
+        private val dark = needing(request.minLight)
+
+        /** The z of the torches already standing in each column x, sorted. */
+        private val torchesByX: Map<Int, IntArray> = snapshot.torches
+            .filter { abs(BlockPos.getY(it) - request.centerY) <= request.vertical }
+            .groupBy({ BlockPos.getX(it) }, { BlockPos.getZ(it) })
+            .mapValues { (_, zs) -> zs.toIntArray().apply { sort() } }
+
+        /** Columns whose floor a torch at (x, z) lights up to [rowLight] / [Request.minLight], keyed by [key]. */
+        private val rowLitCache = HashMap<Long, IntArray>()
+        private val safeCache = HashMap<Long, IntArray>()
 
         /** Columns lit by the torches placed so far in the current row and the one before it. */
         private val lit = BooleanArray(heightmap.size)
@@ -667,69 +698,73 @@ object TorchPlanner {
         private var coverableStamp = 0
         private var candidateStamp = 0
 
+        /** The cells of the extra torches for floor the rows miss, filled by [cells]. */
+        val fillers = HashSet<Int>()
+
         /** The floor cells of the torches in the scan area. */
         fun cells(): List<Int> {
-            val (anchorX, anchorZ) = request.anchor
             val rows = HashMap<Int, IntArray>()
             val first = startIndex(anchorX, snapshot.minX, snapshot.maxX, 0, 1)
-            rows[first] = layRow(first, null, anchorX, anchorZ)
+            rows[first] = layRow(first, null)
             var p = first
-            while (anchorX + p * reach <= snapshot.maxX) {
-                rows[p + 1] = layRow(p + 1, p to rows.getValue(p), anchorX, anchorZ)
+            while (rowX(p) <= snapshot.maxX) {
+                rows[p + 1] = layRow(p + 1, p to rows.getValue(p))
                 p++
             }
             p = first
-            while (anchorX + p * reach >= snapshot.minX) {
-                rows[p - 1] = layRow(p - 1, p to rows.getValue(p), anchorX, anchorZ)
+            while (rowX(p) >= snapshot.minX) {
+                rows[p - 1] = layRow(p - 1, p to rows.getValue(p))
                 p--
             }
 
-            val minX = request.centerX - request.radius
-            val maxX = request.centerX + request.radius
-            val minZ = request.centerZ - request.radius
-            val maxZ = request.centerZ + request.radius
+            val positions = ArrayList<Long>()
+            for ((row, zs) in rows) for (z in zs) positions.add(key(rowX(row), z))
+            val extra = fill(positions)
+
             val cells = ArrayList<Int>()
-            for ((row, zs) in rows) {
-                val x = anchorX + row * reach
-                if (x !in minX..maxX) continue
-                for (z in zs) {
-                    if (z !in minZ..maxZ) continue
-                    val cell = heightmap[column(x, z)]
-                    if (cell >= 0) cells.add(cell)
-                }
+            for (pos in positions + extra) {
+                val x = xOf(pos)
+                val z = zOf(pos)
+                if (x !in scanX || z !in scanZ) continue
+                val cell = heightmap[column(x, z)]
+                if (cell < 0) continue
+                cells.add(cell)
+                if (pos in extra) fillers.add(cell)
             }
             return cells
         }
 
+        private fun rowX(row: Int) = anchorX + row * reach
+
         /**
-         * The torch positions (z) of row [row], walking both ways from a lattice point next to the anchor. Without a
-         * [previous] row only the row's own line needs light, otherwise the band between the two rows does.
+         * The torch positions (z) of row [row], walking both ways from its [start][rowStart]. Without a [previous]
+         * row only the row's own line needs light, otherwise the band between the two rows does.
          */
-        private fun layRow(row: Int, previous: Pair<Int, IntArray>?, anchorX: Int, anchorZ: Int): IntArray {
-            val x = anchorX + row * reach
+        private fun layRow(row: Int, previous: Pair<Int, IntArray>?): IntArray {
+            val x = rowX(row)
             lit.fill(false)
             val band = if (previous == null) {
                 x..x
             } else {
-                val previousX = anchorX + previous.first * reach
-                for (z in previous.second) light(previousX, z)
+                val previousX = rowX(previous.first)
+                for (z in previous.second) light(x = previousX, z = z)
                 if (previousX < x) previousX + 1..x else x..previousX - 1
             }
 
-            // Lattice points in a row are twice the reach apart, every other row is shifted by the reach.
-            val start = anchorZ + startIndex(anchorZ, snapshot.minZ, snapshot.maxZ, Math.floorMod(row, 2), 2) * reach
+            val torches = torchesByX[x] ?: IntArray(0)
+            val start = rowStart(row, torches, previous?.second)
             val zs = IntArrayList()
             zs.add(start)
             light(x, start)
             var z = start
             while (z <= snapshot.maxZ) {
-                z += step(x, z, 1, band)
+                z = next(x, z, 1, band, torches)
                 zs.add(z)
                 light(x, z)
             }
             z = start
             while (z >= snapshot.minZ) {
-                z -= step(x, z, -1, band)
+                z = next(x, z, -1, band, torches)
                 zs.add(z)
                 light(x, z)
             }
@@ -737,40 +772,69 @@ object TorchPlanner {
         }
 
         /**
-         * How far (in [direction]) the torch after the one at ([x], [from]) goes: the largest gap up to twice the reach
-         * that leaves no floor in [band] between the two dark, or the one leaving the least dark floor right after
-         * [from] if every gap does.
+         * Where row [row] starts: on the torch already standing on it closest to the anchor, otherwise halfway
+         * between the two torches of the [previous] row around the anchor, so the rows stay staggered, otherwise
+         * (the first row) on the lattice point next to the anchor.
          */
-        private fun step(x: Int, from: Int, direction: Int, band: IntRange): Int {
-            val maxStep = 2 * reach
-            val minStep = maxOf(1, reach)
-            coverableStamp++
-            for (s in minStep..maxStep) {
-                for (column in litColumns(x, from + direction * s)) coverable[column] = coverableStamp
+        private fun rowStart(row: Int, torches: IntArray, previous: IntArray?): Int {
+            val anchor = anchorZ.coerceIn(snapshot.minZ, snapshot.maxZ)
+            torches.minByOrNull { abs(it - anchor) }?.let { return it }
+            if (previous != null) {
+                val sorted = previous.sortedArray()
+                for (i in 0 until sorted.size - 1) {
+                    if (anchor in sorted[i]..<sorted[i + 1]) return Math.floorDiv(sorted[i] + sorted[i + 1], 2)
+                }
             }
-            for (s in maxStep downTo minStep) {
-                if (darkColumns(x, from, from + direction * s, band, from + direction * s) == 0) return s
-            }
-            // Ties go to the larger gap.
-            return (maxStep downTo minStep).minBy { s ->
-                darkColumns(x, from, from + direction * s, band, from + direction * minStep)
-            }
+            // Lattice points in a row are twice the reach apart, every other row is shifted by the reach.
+            return anchorZ + startIndex(anchorZ, snapshot.minZ, snapshot.maxZ, Math.floorMod(row, 2), 2) * reach
+        }
+
+        /** The torch after the one at ([x], [from]) in [direction]: a torch already standing in the gap, or [step]. */
+        private fun next(x: Int, from: Int, direction: Int, band: IntRange, torches: IntArray): Int {
+            val s = step(x, from, direction, band)
+            val standing = torches.filter { direction * (it - from) in 1..s }.minByOrNull { abs(it - from) }
+            return standing ?: from + direction * s
         }
 
         /**
-         * Floor columns in [band] from [from] to [to] that stay dark with a torch at ([x], [next]), not counting
-         * the ones no candidate could light.
+         * How far (in [direction]) the torch after the one at ([x], [from]) goes: the largest gap up to twice the reach
+         * that leaves no floor in [band] between the two dark, or the one leaving the least dark floor between them if
+         * every gap does.
          */
-        private fun darkColumns(x: Int, from: Int, next: Int, band: IntRange, to: Int): Int {
+        private fun step(x: Int, from: Int, direction: Int, band: IntRange): Int {
+            val maxStep = 2 * reach
+            coverableStamp++
+            for (s in 1..maxStep) {
+                for (column in litColumns(x, from + direction * s)) coverable[column] = coverableStamp
+            }
+            var best = maxStep
+            var bestDark = Int.MAX_VALUE
+            // Ties go to the larger gap.
+            for (s in maxStep downTo 1) {
+                val dark = darkColumns(x, from, from + direction * s, band)
+                if (dark == 0) return s
+                if (dark < bestDark) {
+                    best = s
+                    bestDark = dark
+                }
+            }
+            return best
+        }
+
+        /**
+         * Floor columns in [band] from [from] to [next] that need light and stay dark with a torch at ([x], [next]),
+         * not counting the ones no candidate of this step could light.
+         */
+        private fun darkColumns(x: Int, from: Int, next: Int, band: IntRange): Int {
             candidateStamp++
             for (column in litColumns(x, next)) candidate[column] = candidateStamp
             var dark = 0
             for (bx in band) {
                 if (bx !in snapshot.minX..snapshot.maxX) continue
-                for (bz in minOf(from, to)..maxOf(from, to)) {
+                for (bz in minOf(from, next)..maxOf(from, next)) {
                     if (bz !in snapshot.minZ..snapshot.maxZ) continue
                     val column = column(bx, bz)
-                    if (heightmap[column] < 0 || lit[column] || candidate[column] == candidateStamp) continue
+                    if (!needsLight[column] || lit[column] || candidate[column] == candidateStamp) continue
                     if (coverable[column] == coverableStamp) dark++
                 }
             }
@@ -781,33 +845,91 @@ object TorchPlanner {
             for (column in litColumns(x, z)) lit[column] = true
         }
 
-        private fun litColumns(x: Int, z: Int): IntArray = litCache.getOrPut(key(x, z)) {
-            val columns = IntArrayList()
-            if (x in snapshot.minX..snapshot.maxX && z in snapshot.minZ..snapshot.maxZ) {
-                val cell = heightmap[column(x, z)]
-                if (cell >= 0) {
-                    spreader.spread(cell, request.emission, request.emission - reach) { reached, _ ->
-                        val column = reached / snapshot.sizeY
-                        if (heightmap[column] == reached) columns.add(column)
-                    }
+        /**
+         * Extra torches for the dark floor in the scan area that none of the row [positions] lights, each where it
+         * lights the most of it: on a row line if one there reaches it, otherwise anywhere.
+         */
+        private fun fill(positions: List<Long>): Set<Long> {
+            val safe = BooleanArray(heightmap.size)
+            for (pos in positions) for (column in safeColumns(xOf(pos), zOf(pos))) safe[column] = true
+            val added = LinkedHashSet<Long>()
+            for (x in scanX) {
+                for (z in scanZ) {
+                    val column = column(x, z)
+                    if (!dark[column] || safe[column]) continue
+                    val filler = bestFiller(x, z, safe, onRows = true) ?: bestFiller(x, z, safe, onRows = false) ?: continue
+                    added.add(filler)
+                    for (covered in safeColumns(xOf(filler), zOf(filler))) safe[covered] = true
                 }
-            } else {
-                // Beyond the snapshot: as on flat ground.
-                for (dx in -reach..reach) {
-                    val rest = reach - abs(dx)
-                    for (dz in -rest..rest) {
-                        val cx = x + dx
-                        val cz = z + dz
-                        if (cx in snapshot.minX..snapshot.maxX && cz in snapshot.minZ..snapshot.maxZ) columns.add(column(cx, cz))
+            }
+            return added
+        }
+
+        /** The position in the scan area whose torch lights the floor at ([x], [z]) and the most other dark floor. */
+        private fun bestFiller(x: Int, z: Int, safe: BooleanArray, onRows: Boolean): Long? {
+            val target = column(x, z)
+            val lightReach = request.lightReach
+            var best: Long? = null
+            var bestCount = 0
+            for (cx in maxOf(x - lightReach, scanX.first)..minOf(x + lightReach, scanX.last)) {
+                if (onRows && Math.floorMod(cx - anchorX, reach) != 0) continue
+                val rest = lightReach - abs(cx - x)
+                for (cz in maxOf(z - rest, scanZ.first)..minOf(z + rest, scanZ.last)) {
+                    if (heightmap[column(cx, cz)] < 0) continue
+                    val columns = safeColumns(cx, cz)
+                    if (target !in columns) continue
+                    val count = columns.count { dark[it] && !safe[it] }
+                    if (count > bestCount) {
+                        best = key(cx, cz)
+                        bestCount = count
                     }
                 }
             }
-            columns.toArray()
+            return best
         }
+
+        private fun needing(light: Int) = BooleanArray(heightmap.size) { column ->
+            val cell = heightmap[column]
+            cell >= 0 && snapshot.blockLight(cell) < light &&
+                request.sphere?.contains(snapshot.xOf(cell), snapshot.yOf(cell), snapshot.zOf(cell)) != false
+        }
+
+        private fun litColumns(x: Int, z: Int) = litColumns(x, z, rowLight, rowLitCache)
+
+        private fun safeColumns(x: Int, z: Int) = litColumns(x, z, request.minLight, safeCache)
+
+        /** Columns whose floor a torch at ([x], [z]) lights up to [minLight]. */
+        private fun litColumns(x: Int, z: Int, minLight: Int, cache: HashMap<Long, IntArray>): IntArray =
+            cache.getOrPut(key(x, z)) {
+                val columns = IntArrayList()
+                if (x in snapshot.minX..snapshot.maxX && z in snapshot.minZ..snapshot.maxZ) {
+                    val cell = heightmap[column(x, z)]
+                    if (cell >= 0) {
+                        spreader.spread(cell, request.emission, minLight) { reached, _ ->
+                            val column = reached / snapshot.sizeY
+                            if (heightmap[column] == reached) columns.add(column)
+                        }
+                    }
+                } else {
+                    // Beyond the snapshot: as on flat ground.
+                    val lightReach = request.emission - minLight
+                    for (dx in -lightReach..lightReach) {
+                        val rest = lightReach - abs(dx)
+                        for (dz in -rest..rest) {
+                            val cx = x + dx
+                            val cz = z + dz
+                            if (cx in snapshot.minX..snapshot.maxX && cz in snapshot.minZ..snapshot.maxZ) columns.add(column(cx, cz))
+                        }
+                    }
+                }
+                columns.toArray()
+            }
 
         private fun column(x: Int, z: Int) = (x - snapshot.minX) * sizeZ + (z - snapshot.minZ)
 
         private fun key(x: Int, z: Int) = x.toLong() shl 32 or (z.toLong() and 0xFFFFFFFFL)
+        private fun xOf(key: Long) = (key shr 32).toInt()
+        private fun zOf(key: Long) = key.toInt()
 
         /**
          * The index k of the lattice line `anchor + k * reach` (with k ≡ [parity] mod [modulus]) to start from: next
@@ -841,8 +963,8 @@ object TorchPlanner {
         }
     }
 
-    private fun spot(snapshot: LightSnapshot, cell: Int, kind: SpotKind) =
-        Spot(snapshot.xOf(cell), snapshot.yOf(cell), snapshot.zOf(cell), kind)
+    private fun spot(snapshot: LightSnapshot, cell: Int, kind: SpotKind, filler: Boolean = false) =
+        Spot(snapshot.xOf(cell), snapshot.yOf(cell), snapshot.zOf(cell), kind, filler)
 
     private fun preview(snapshot: LightSnapshot, targets: Targets, covers: IntArray): LongArray {
         return LongArray(covers.size) {

@@ -72,7 +72,7 @@
   "lightoverlay.config.grid_pattern.staggered": "Staggered rows",
   "lightoverlay.config.grid_pattern.square": "Square",
   "lightoverlay.config.grid_adaptive_spacing": "Adapt Rows to Terrain",
-  "lightoverlay.config.grid_adaptive_spacing.description": "Staggered rows only. Follows the height of the floor and moves the torches in a row closer together wherever hills, steps or holes would otherwise leave dark blocks between them, simulating the torch light over the real terrain. The rows themselves stay straight and evenly spaced, and on flat ground nothing changes.",
+  "lightoverlay.config.grid_adaptive_spacing.description": "Staggered rows only. Follows the height of the floor and moves the torches in a row closer together wherever hills, steps or holes would otherwise leave dark blocks between them, simulating the torch light over the real terrain. The rows themselves stay straight and evenly spaced, and on flat ground nothing changes. Torches you already placed are kept in the rows, and dark blocks the rows can't reach (behind ledges, in holes) get extra torches.",
   "lightoverlay.config.grid_anchor": "Align To",
   "lightoverlay.config.grid_anchor.description": "What the grid lines up with. Hold the toggle key and press the Pin Torch Grid key (F7 + G by default) to pin the grid to the block you look at instead; press it again on the same spot to unpin.\n\nWorld: the world origin, so the grid is the same everywhere.\nNearest torch: the torch closest to you.\nNewest torch: the torch placed last, so the grid re-aligns whenever you place a torch off the grid.",
   "lightoverlay.config.grid_anchor.world": "World",
