@@ -1,17 +1,13 @@
 package de.lenox.lightoverlay
 
-import net.minecraft.core.BlockPos
-import net.minecraft.core.Direction
-import net.minecraft.world.level.Level
-import net.minecraft.world.level.LightLayer
-import net.minecraft.world.level.block.BaseTorchBlock
-
 /**
  * A copy of the blocks in a box that matter for lighting: how much each cell dampens light, which cells are floors
  * (open cells on a sturdy top face, where mobs spawn and torches can be placed) with their block light, and where
  * torches stand. Taken on the client thread, so [TorchPlanner] can work on it in the background.
  *
  * Cells are addressed by an index; [index] and [xOf]/[yOf]/[zOf] convert between it and block coordinates.
+ *
+ * This class doesn't touch Minecraft itself (so the planner can be tested without it), [take] fills it from a level.
  */
 class LightSnapshot private constructor(
     val minX: Int, val minY: Int, val minZ: Int,
@@ -29,7 +25,7 @@ class LightSnapshot private constructor(
      */
     private val floorLight = ByteArray(cellCount).also { it.fill(-1) }
 
-    /** Positions ([BlockPos.asLong]) of all torches in the box. */
+    /** Positions (`BlockPos.asLong`) of all torches in the box. */
     var torches: LongArray = LongArray(0)
         private set
 
@@ -177,74 +173,29 @@ class LightSnapshot private constructor(
         }
     }
 
+    /** Sets the light dampening of [cell] (0 for air, 15 for opaque). For [take] and tests. */
+    internal fun setDampening(cell: Int, value: Int) {
+        dampening[cell] = value.toByte()
+    }
+
+    /** Makes [cell] a floor with block light [light]; [placeable] if a torch can go there. For [take] and tests. */
+    internal fun setFloor(cell: Int, light: Int, placeable: Boolean) {
+        floorLight[cell] = ((light and LIGHT_MASK) or (if (placeable) PLACEABLE_FLAG.toInt() else 0)).toByte()
+    }
+
+    /** Sets the positions (`BlockPos.asLong` layout) of the torches in the box. For [take] and tests. */
+    internal fun setTorches(positions: LongArray) {
+        torches = positions
+    }
+
     companion object {
         const val UNREACHABLE = Int.MAX_VALUE
         private const val OPAQUE: Byte = 15
         private const val PLACEABLE_FLAG: Byte = 32
         private const val LIGHT_MASK = 0x0F
 
-        /** Copies the box from [minX], [minY], [minZ] to [maxX], [maxY], [maxZ] (inclusive), clamped to the build height. */
-        fun take(level: Level, minX: Int, minY: Int, minZ: Int, maxX: Int, maxY: Int, maxZ: Int): LightSnapshot {
-            val bottom = maxOf(minY, level.minY)
-            val top = maxOf(bottom, minOf(maxY, level.maxY))
-            val snapshot = LightSnapshot(minX, bottom, minZ, maxX - minX + 1, top - bottom + 1, maxZ - minZ + 1)
-            snapshot.fill(level)
-            return snapshot
-        }
-    }
-
-    private fun fill(level: Level) {
-        val pos = BlockPos.MutableBlockPos()
-        val torchList = ArrayList<Long>()
-        val chunkSource = level.chunkSource
-        val minChunkX = minX shr 4
-        val maxChunkX = maxX shr 4
-        val minChunkZ = minZ shr 4
-        val maxChunkZ = maxZ shr 4
-
-        for (cx in minChunkX..maxChunkX) {
-            val startX = maxOf(minX, cx shl 4)
-            val endX = minOf(maxX, (cx shl 4) + 15)
-            for (cz in minChunkZ..maxChunkZ) {
-                val chunk = chunkSource.getChunkNow(cx, cz) ?: continue
-                val startZ = maxOf(minZ, cz shl 4)
-                val endZ = minOf(maxZ, (cz shl 4) + 15)
-                for (x in startX..endX) {
-                    val baseX = (x - minX) * strideX
-                    for (z in startZ..endZ) {
-                        val baseXZ = baseX + (z - minZ) * sizeY
-                        pos.set(x, minY - 1, z)
-                        val belowState = chunk.getBlockState(pos)
-                        var floorBelow = !belowState.isAir && belowState.isFaceSturdy(level, pos, Direction.UP)
-                        for (y in minY..maxY) {
-                            pos.set(x, y, z)
-                            val state = chunk.getBlockState(pos)
-                            val cell = baseXZ + (y - minY)
-                            if (state.isAir) {
-                                // Air has dampening 0 (already initialized), is non-solid, and can hold a torch.
-                                if (floorBelow) {
-                                    floorLight[cell] = (level.getBrightness(LightLayer.BLOCK, pos) or PLACEABLE_FLAG.toInt()).toByte()
-                                }
-                                floorBelow = false
-                                continue
-                            }
-                            //? if >=26.1 {
-                            /*dampening[cell] = state.lightDampening.toByte()
-                            *///?} else {
-                            dampening[cell] = state.lightBlock.toByte()
-                            //?}
-                            if (floorBelow && state.getCollisionShape(level, pos).isEmpty && state.fluidState.isEmpty) {
-                                val light = level.getBrightness(LightLayer.BLOCK, pos)
-                                val flags = if (state.canBeReplaced()) PLACEABLE_FLAG.toInt() else 0
-                                floorLight[cell] = (light or flags).toByte()
-                            }
-                            if (state.block is BaseTorchBlock) torchList.add(pos.asLong())
-                            floorBelow = state.isFaceSturdy(level, pos, Direction.UP)
-                        }
-                    }
-                }
-            }
-        }
-        torches = torchList.toLongArray()
+        /** An empty box (all air, no floors) from [minX], [minY], [minZ] with the given size. */
+        internal fun empty(minX: Int, minY: Int, minZ: Int, sizeX: Int, sizeY: Int, sizeZ: Int) =
+            LightSnapshot(minX, minY, minZ, sizeX, sizeY, sizeZ)
     }
 }

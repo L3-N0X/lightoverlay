@@ -20,11 +20,11 @@ import kotlin.math.sqrt
  *
  * Every few ticks the client thread copies the blocks around the player into a [LightSnapshot], and a background
  * thread turns it into a [Plan]:
- * - **Smart mode** snaps the planning region to a world-aligned chunk/vertical grid (`16x8x16`) with a generous
- *   core area plus a full-light-reach halo, simulates exact 3D Minecraft block light on every valid torch spot,
- *   and runs [TorchOptimizer] purely from world geometry and lighting (independent of player position, heading, or
- *   history). While the player moves within the same snapped region and the world is unchanged, the solved torch
- *   positions are cached and only the `NEXT` indicator is re-ranked by walking distance around walls.
+ * - **Smart mode** keeps a [SmartPlanner]: a plan of torch positions that persists while the player moves. The area
+ *   that has to be lit (the core) is snapped to a world-aligned grid around the player; whenever it or the world
+ *   changes, the planner keeps the planned torches that still make sense and adds torches for the dark floor they
+ *   don't light ([TorchOptimizer]). The next torch is the planned one closest to the player, counted in steps
+ *   around walls, and it stays the next one until it is placed or another one is clearly closer.
  * - **Grid mode** lays a [GridPattern] lattice (or [AdaptiveRows] for terrain-following staggered rows) over the floor.
  */
 object TorchPlanner {
@@ -62,28 +62,31 @@ object TorchPlanner {
     private const val MAX_GRID_VERTICAL = 12
     private const val MAX_VERTICAL_LOOK_AHEAD = 4
 
-    /** World-grid quantization for Smart mode so the planning box doesn't shift with every step. */
+    /**
+     * Smart mode's core is snapped to this world grid around the player, so it only moves when the player crosses
+     * into the next cell. Each move plans the newly covered strip at once, which packs better than block by block.
+     */
     private const val SNAP_XZ = 16
     private const val SNAP_Y = 8
 
-    /** Smart mode planning & snapshot caps (generous core + full-reach halo so torches see surrounding terrain). */
+    /** Smart mode caps: core radius (around the snapped centre) and the snapshot around it. */
     private const val MAX_SMART_SCAN_RADIUS = 32
     private const val MAX_SMART_VERTICAL_RADIUS = 16
     private const val MAX_CORE_RADIUS = 36
     private const val MAX_CORE_VERTICAL = 16
-    private const val MAX_SNAPSHOT_RADIUS = 46
+    private const val MAX_SNAPSHOT_RADIUS = 56
     private const val MAX_SNAPSHOT_VERTICAL = 24
 
     /** Ticks between plans, independent of the overlay's update interval so the suggestions keep up with walking. */
     private const val PLAN_INTERVAL_TICKS = 5
 
-    /** Upper bound on torches planned in one Smart region. */
-    private const val MAX_SMART_SPOTS = 96
+    /**
+     * The next torch only changes to another planned torch (while it's still planned) if that one is closer by more
+     * than this many steps, or by more than half the distance to the next torch.
+     */
+    private const val NEXT_HYSTERESIS = 6
 
-    /** The next-torch highlight only switches if another torch beats it by more than this rank margin. */
-    private const val NEXT_HYSTERESIS = 4
-
-    /** Cost of dark floor the player can't walk to inside the snapshot (behind a wall), on top of its distance. */
+    /** Cost of a spot the player can't walk to inside the snapshot (behind a wall), on top of its distance. */
     private const val UNREACHABLE_COST = 100_000
 
     @Volatile
@@ -105,29 +108,12 @@ object TorchPlanner {
     @Volatile
     private var generation = 0
 
-    /**
-     * World-space inputs that determine the Smart placement solution (excludes player coordinates within the snapped
-     * cell so walking around inside a chunk reuses the solved placement without re-running [TorchOptimizer]).
-     */
-    private data class SmartKey(
-        val snapX: Int, val snapY: Int, val snapZ: Int,
-        val coreRadius: Int, val coreVertical: Int,
-        val emission: Int, val minLight: Int,
-        val sphere: FarmLock.Sphere?
-    )
+    /** Bumped when the level changes: Smart mode's plan belongs to one level. */
+    @Volatile
+    private var levelEpoch = 0
 
-    private class SolvedSpot(val cell: Int, val x: Int, val y: Int, val z: Int, val coverCells: IntArray)
-
-    private class SmartCache(
-        val generation: Int,
-        val key: SmartKey,
-        val snapshot: LightSnapshot,
-        val spots: List<SolvedSpot>
-    )
-
-    /** Cached world-canonical Smart solution and last `NEXT` highlight; only touched on the planner thread. */
-    private var smartCache: SmartCache? = null
-    private var lastNextGeneration = -1
+    /** Smart mode's plan and its next torch; only touched on the planner thread. */
+    private val smartPlanner = SmartPlanner()
     private var lastNextPos: Long? = null
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -141,6 +127,7 @@ object TorchPlanner {
             lastLevel = level
             pinned = null
             generation++
+            levelEpoch++
             forgetTorches()
         }
         val mode = LightOverlayConfig.torchHelperMode
@@ -168,7 +155,9 @@ object TorchPlanner {
             val scanVertical = LightOverlayConfig.verticalRadius.coerceIn(4, MAX_SMART_VERTICAL_RADIUS)
             val coreRadius = minOf(maxOf(scanRadius, 16) + SNAP_XZ / 2, MAX_CORE_RADIUS)
             val coreVertical = minOf(maxOf(scanVertical, 8) + SNAP_Y / 2, MAX_CORE_VERTICAL)
-            val haloXZ = lightReach + lookAhead / 2
+            // The halo lets torches at the core's edge see the floor their light reaches beyond it, and what lies
+            // beyond that, so a torch at the edge isn't placed where the next one would end up cramped against it.
+            val haloXZ = 2 * lightReach
             val haloY = minOf(lightReach, 8 + lookAhead / 2)
             val snapRadius = minOf(coreRadius + haloXZ, MAX_SNAPSHOT_RADIUS)
             val snapVertical = minOf(coreVertical + haloY, MAX_SNAPSHOT_VERTICAL)
@@ -191,7 +180,8 @@ object TorchPlanner {
                 reach = maxOf(1, emission - LightOverlayConfig.minLightLevel - LightOverlayConfig.gridMargin),
                 adaptive = false,
                 anchor = 0 to 0,
-                sphere = FarmLock.sphere
+                sphere = FarmLock.sphere,
+                epoch = levelEpoch
             )
         } else {
             val radius = minOf(LightOverlayConfig.horizontalRadius, MAX_GRID_RADIUS)
@@ -219,7 +209,8 @@ object TorchPlanner {
                 reach = maxOf(1, emission - LightOverlayConfig.minLightLevel - LightOverlayConfig.gridMargin),
                 adaptive = LightOverlayConfig.gridPattern == GridPattern.STAGGERED && LightOverlayConfig.gridAdaptiveSpacing,
                 anchor = gridAnchor(snapshot, player.x, player.z),
-                sphere = FarmLock.sphere
+                sphere = FarmLock.sphere,
+                epoch = levelEpoch
             )
         }
 
@@ -353,15 +344,13 @@ object TorchPlanner {
         val adaptive: Boolean,
         val anchor: Pair<Int, Int>,
         /** While locked, only dark floor inside the [FarmLock] spawn shell needs light. */
-        val sphere: FarmLock.Sphere?
+        val sphere: FarmLock.Sphere?,
+        /** [levelEpoch] when the request was made. */
+        val epoch: Int
     ) {
         /** Blocks a torch lights up in every direction, ignoring walls. */
         val lightReach get() = emission - minLight
 
-        fun inCoreArea(x: Int, y: Int, z: Int): Boolean =
-            abs(x - snapX) <= radius && abs(z - snapZ) <= radius && abs(y - snapY) <= vertical
-
-        fun smartKey() = SmartKey(snapX, snapY, snapZ, radius, vertical, emission, minLight, sphere)
 
         fun distanceTo(x: Int, y: Int, z: Int): Double {
             val dx = x + 0.5 - playerX
@@ -401,53 +390,6 @@ object TorchPlanner {
         }
     }
 
-    /**
-     * Dark floor targets for Smart mode, partitioned into required core targets (`0 until coreCount`) and
-     * surrounding halo context targets (`coreCount until cells.size`), together with their 3D floor adjacency.
-     */
-    private class SmartTargets(private val snapshot: LightSnapshot, private val request: Request) {
-        val idOf = IntArray(snapshot.cellCount) { -1 }
-        val cells: IntArray
-        val coreCount: Int
-        var minCoreY = Int.MAX_VALUE
-            private set
-        var maxCoreY = Int.MIN_VALUE
-            private set
-
-        init {
-            val core = IntArrayList()
-            val halo = IntArrayList()
-            for (cell in 0 until snapshot.cellCount) {
-                if (!snapshot.isFloor(cell) || snapshot.blockLight(cell) >= request.minLight) continue
-                val x = snapshot.xOf(cell)
-                val y = snapshot.yOf(cell)
-                val z = snapshot.zOf(cell)
-                if (request.sphere?.contains(x, y, z) == false) continue
-                if (request.inCoreArea(x, y, z)) {
-                    core.add(cell)
-                    if (y < minCoreY) minCoreY = y
-                    if (y > maxCoreY) maxCoreY = y
-                } else {
-                    halo.add(cell)
-                }
-            }
-            coreCount = core.size
-            val total = coreCount + halo.size
-            cells = IntArray(total)
-            for (i in 0 until coreCount) {
-                val cell = core.get(i)
-                cells[i] = cell
-                idOf[cell] = i
-            }
-            for (i in 0 until halo.size) {
-                val cell = halo.get(i)
-                val id = coreCount + i
-                cells[id] = cell
-                idOf[cell] = id
-            }
-        }
-    }
-
     private fun compute(snapshot: LightSnapshot, request: Request, generation: Int): Plan {
         return when (request.mode) {
             TorchHelperMode.SMART -> planSmart(snapshot, request, generation)
@@ -457,25 +399,26 @@ object TorchPlanner {
     }
 
     private fun planSmart(snapshot: LightSnapshot, request: Request, generation: Int): Plan {
-        val cacheKey = request.smartKey()
-        val cached = smartCache
-        val solved = if (cached != null && cached.generation == generation && cached.key == cacheKey && snapshot.sameAs(cached.snapshot)) {
-            cached.spots
-        } else {
-            val fresh = solveSmart(snapshot, request)
-            smartCache = SmartCache(generation, cacheKey, snapshot, fresh)
-            fresh
-        }
-
-        if (solved.isEmpty()) {
-            if (lastNextGeneration != generation) {
-                lastNextGeneration = generation
-                lastNextPos = null
-            }
+        val sphere = request.sphere
+        val params = SmartPlanner.Params(
+            core = SmartPlanner.Area(
+                request.snapX - request.radius, request.snapX + request.radius,
+                request.snapY - request.vertical, request.snapY + request.vertical,
+                request.snapZ - request.radius, request.snapZ + request.radius
+            ),
+            emission = request.emission,
+            minLight = request.minLight,
+            needsLight = sphere?.let { { x: Int, y: Int, z: Int -> it.contains(x, y, z) } },
+            context = Triple(request.epoch, request.emission to request.minLight, sphere)
+        )
+        val torches = smartPlanner.update(snapshot, params)
+        if (generation != this.generation) return Plan.EMPTY
+        if (torches.isEmpty()) {
+            lastNextPos = null
             return Plan.EMPTY
         }
 
-        // Rank the world-canonical spots by walking distance around walls from the player's current position.
+        // Rank the planned torches by how far the player has to walk to them, around walls.
         val playerX = request.centerX.coerceIn(snapshot.minX, snapshot.maxX)
         val playerY = request.centerY.coerceIn(snapshot.minY, snapshot.maxY)
         val playerZ = request.centerZ.coerceIn(snapshot.minZ, snapshot.maxZ)
@@ -486,232 +429,25 @@ object TorchPlanner {
                 abs(snapshot.yOf(cell) - playerY) + abs(snapshot.zOf(cell) - playerZ)
         }
 
-        class Ranked(val spot: SolvedSpot, val pos: Long, val rankCost: Int, val darkCost: Int, val spotCost: Int)
-        val ranked = solved.map { s ->
-            val spotCost = cost(s.cell)
-            val darkCost = s.coverCells.minOfOrNull { cost(it) } ?: spotCost
-            Ranked(s, BlockPos.asLong(s.x, s.y, s.z), darkCost + spotCost, darkCost, spotCost)
-        }.sortedWith(
-            compareBy<Ranked> { it.rankCost }
-                .thenBy { it.darkCost }
-                .thenBy { it.spotCost }
-                .thenBy { it.pos }
-        )
+        class Ranked(val torch: SmartPlanner.Torch, val pos: Long, val cost: Int)
+        val ranked = torches.map { Ranked(it, BlockPos.asLong(it.x, it.y, it.z), cost(it.cell)) }
+            .sortedWith(compareBy<Ranked> { it.cost }.thenBy { it.pos })
 
+        // The next torch stays the same while it's planned, unless another one is clearly closer.
         var next = ranked.first()
-        val prevNext = if (lastNextGeneration == generation) ranked.find { it.pos == lastNextPos } else null
-        if (prevNext != null && prevNext.rankCost <= next.rankCost + NEXT_HYSTERESIS) {
-            next = prevNext
-        }
-        lastNextGeneration = generation
+        val previous = ranked.find { it.pos == lastNextPos }
+        if (previous != null && previous.cost <= next.cost + maxOf(NEXT_HYSTERESIS, next.cost / 2)) next = previous
         lastNextPos = next.pos
 
         val suggested = ranked.asSequence().filter { it !== next }.take(request.count - 1)
-        val planSpots = listOf(Spot(next.spot.x, next.spot.y, next.spot.z, SpotKind.NEXT)) +
-            suggested.map { Spot(it.spot.x, it.spot.y, it.spot.z, SpotKind.SUGGESTED) }
-        val preview = LongArray(next.spot.coverCells.size) { i ->
-            val cell = next.spot.coverCells[i]
+        val planSpots = listOf(Spot(next.torch.x, next.torch.y, next.torch.z, SpotKind.NEXT)) +
+            suggested.map { Spot(it.torch.x, it.torch.y, it.torch.z, SpotKind.SUGGESTED) }
+        val preview = LongArray(next.torch.lit.size) { i ->
+            val cell = next.torch.lit[i]
             BlockPos.asLong(snapshot.xOf(cell), snapshot.yOf(cell), snapshot.zOf(cell))
         }
         return Plan(planSpots, preview)
     }
-
-    /** Computes the world-canonical set of smart torches for [snapshot], independent of player position. */
-    private fun solveSmart(snapshot: LightSnapshot, request: Request): List<SolvedSpot> {
-        val targets = SmartTargets(snapshot, request)
-        if (targets.coreCount == 0) return emptyList()
-
-        val lightReach = request.lightReach
-        val spreader = snapshot.Spreader()
-
-        // Build 3D floor-adjacency graph for frontier propagation and existing world-light frontier detection.
-        val totalTargets = targets.cells.size
-        val worldLitAdjacent = BooleanArray(totalTargets)
-        val neighborStart = IntArray(totalTargets + 1)
-        val neighborBuf = IntArrayList(totalTargets * 4)
-        for (t in 0 until totalTargets) {
-            val cell = targets.cells[t]
-            val x = snapshot.xOf(cell)
-            val y = snapshot.yOf(cell)
-            val z = snapshot.zOf(cell)
-            val canStepUp = y < snapshot.maxY && !snapshot.isOpaque(cell + 1)
-            for (dir in CARDINAL_DIRS) {
-                val nx = x + dir[0]
-                val nz = z + dir[1]
-                if (nx !in snapshot.minX..snapshot.maxX || nz !in snapshot.minZ..snapshot.maxZ) continue
-                val sideCell = snapshot.index(nx, y, nz)
-                checkAdjacentFloor(snapshot, targets, request.minLight, sideCell, t, worldLitAdjacent, neighborBuf)
-                if (canStepUp) {
-                    val upCell = sideCell + 1
-                    checkAdjacentFloor(snapshot, targets, request.minLight, upCell, t, worldLitAdjacent, neighborBuf)
-                }
-                if (y > snapshot.minY && !snapshot.isOpaque(sideCell)) {
-                    val downCell = sideCell - 1
-                    checkAdjacentFloor(snapshot, targets, request.minLight, downCell, t, worldLitAdjacent, neighborBuf)
-                }
-            }
-            neighborStart[t + 1] = neighborBuf.size
-        }
-        val neighbors = neighborBuf.toArray()
-
-        // Only evaluate placeable floor cells within horizontal and vertical light reach of at least one core target.
-        val nearCore = nearCoreColumns(snapshot, targets, lightReach)
-        val minCandY = maxOf(snapshot.minY, targets.minCoreY - lightReach)
-        val maxCandY = minOf(snapshot.maxY, targets.maxCoreY + lightReach)
-
-        val candidates = ArrayList<TorchOptimizer.Candidate>()
-        val coversBuf = IntArrayList(512)
-        val lightsBuf = ByteArrayList(512)
-        val latticeCache = FloatArray(snapshot.sizeX * snapshot.sizeZ) { -1f }
-        val sizeY = snapshot.sizeY
-
-        for (cell in 0 until snapshot.cellCount) {
-            if (!snapshot.canPlaceTorch(cell)) continue
-            val column = cell / sizeY
-            if (!nearCore[column]) continue
-            val y = snapshot.yOf(cell)
-            if (y !in minCandY..maxCandY) continue
-
-            coversBuf.clear()
-            lightsBuf.clear()
-            var coreHits = 0
-            var truncated = false
-            spreader.spread(cell, request.emission, request.minLight) { reached, light ->
-                val id = targets.idOf[reached]
-                if (id >= 0) {
-                    coversBuf.add(id)
-                    lightsBuf.add(light.toByte())
-                    if (id < targets.coreCount) coreHits++
-                }
-                if (light > request.minLight && !truncated) {
-                    val rx = snapshot.xOf(reached)
-                    val rz = snapshot.zOf(reached)
-                    truncated = rx == snapshot.minX || rx == snapshot.maxX || rz == snapshot.minZ || rz == snapshot.maxZ
-                }
-            }
-            if (coreHits == 0) continue
-
-            val x = snapshot.xOf(cell)
-            val z = snapshot.zOf(cell)
-            var lattice = latticeCache[column]
-            if (lattice < 0f) {
-                lattice = TorchOptimizer.leeLatticeScore(x, z, lightReach)
-                latticeCache[column] = lattice
-            }
-            val openness = floorOpenness(snapshot, cell, x, y, z)
-            candidates.add(
-                TorchOptimizer.Candidate(
-                    cell = cell,
-                    x = x, y = y, z = z,
-                    covers = coversBuf.toArray(),
-                    lights = lightsBuf.toArray(),
-                    coreCount = coreHits,
-                    openness = openness,
-                    latticeScore = lattice,
-                    truncated = truncated
-                )
-            )
-        }
-
-        val chosen = TorchOptimizer.solve(
-            candidates = candidates,
-            coreTargetCount = targets.coreCount,
-            totalTargetCount = totalTargets,
-            worldLitAdjacent = worldLitAdjacent,
-            neighborStart = neighborStart,
-            neighbors = neighbors,
-            reach = lightReach,
-            maxPicks = MAX_SMART_SPOTS
-        )
-        return chosen.map { c ->
-            val coverCells = IntArray(c.covers.size) { targets.cells[c.covers[it]] }
-            SolvedSpot(c.cell, c.x, c.y, c.z, coverCells)
-        }
-    }
-
-    private fun checkAdjacentFloor(
-        snapshot: LightSnapshot,
-        targets: SmartTargets,
-        minLight: Int,
-        nbCell: Int,
-        targetId: Int,
-        worldLitAdjacent: BooleanArray,
-        neighborBuf: IntArrayList
-    ) {
-        if (!snapshot.isFloor(nbCell)) return
-        if (snapshot.blockLight(nbCell) >= minLight) {
-            worldLitAdjacent[targetId] = true
-        } else {
-            val nbId = targets.idOf[nbCell]
-            if (nbId >= 0) neighborBuf.add(nbId)
-        }
-    }
-
-    /**
-     * Openness in `[0f, 1f]` of a candidate floor cell: rewards flat walkable neighbours (0.2 each) and open
-     * headroom above (0.2), so torches prefer open floors over wall edges, corners, crawlspaces, and 1-block pillars.
-     */
-    private fun floorOpenness(snapshot: LightSnapshot, cell: Int, x: Int, y: Int, z: Int): Float {
-        var score = 0f
-        if (y >= snapshot.maxY || !snapshot.isOpaque(cell + 1)) score += 0.2f
-        for (dir in CARDINAL_DIRS) {
-            val nx = x + dir[0]
-            val nz = z + dir[1]
-            if (nx !in snapshot.minX..snapshot.maxX || nz !in snapshot.minZ..snapshot.maxZ) continue
-            val side = snapshot.index(nx, y, nz)
-            if (snapshot.isOpaque(side)) continue
-            val hasWalkableFloor = snapshot.isFloor(side) ||
-                (y > snapshot.minY && snapshot.isFloor(side - 1)) ||
-                (y < snapshot.maxY && snapshot.isFloor(side + 1))
-            if (hasWalkableFloor) score += 0.2f
-        }
-        return score
-    }
-
-    /**
-     * Per column (x, z) of the snapshot, whether a core dark floor is within [reach] blocks horizontally (taxicab,
-     * like light), found with a breadth-first search from core dark columns. Torches elsewhere cannot cover any core floor.
-     */
-    private fun nearCoreColumns(snapshot: LightSnapshot, targets: SmartTargets, reach: Int): BooleanArray {
-        val sizeZ = snapshot.sizeZ
-        val columns = snapshot.sizeX * sizeZ
-        val distance = IntArray(columns) { Int.MAX_VALUE }
-        val queue = IntArray(columns)
-        var head = 0
-        var tail = 0
-        for (i in 0 until targets.coreCount) {
-            val column = targets.cells[i] / snapshot.sizeY
-            if (distance[column] != 0) {
-                distance[column] = 0
-                queue[tail++] = column
-            }
-        }
-        while (head < tail) {
-            val column = queue[head++]
-            val next = distance[column] + 1
-            if (next > reach) continue
-            val x = column / sizeZ
-            val z = column % sizeZ
-            fun visit(neighbour: Int) {
-                if (distance[neighbour] > next) {
-                    distance[neighbour] = next
-                    queue[tail++] = neighbour
-                }
-            }
-            if (x > 0) visit(column - sizeZ)
-            if (x < snapshot.sizeX - 1) visit(column + sizeZ)
-            if (z > 0) visit(column - 1)
-            if (z < sizeZ - 1) visit(column + 1)
-        }
-        return BooleanArray(columns) { distance[it] <= reach }
-    }
-
-    private val CARDINAL_DIRS = arrayOf(
-        intArrayOf(-1, 0),
-        intArrayOf(1, 0),
-        intArrayOf(0, -1),
-        intArrayOf(0, 1)
-    )
 
     private fun planGrid(snapshot: LightSnapshot, request: Request, targets: Targets, spreader: LightSnapshot.Spreader): Plan {
         val playerY = floor(request.playerY).toInt()
@@ -1138,22 +874,5 @@ object TorchPlanner {
 
         fun isEmpty() = size == 0
         fun toArray(): IntArray = data.copyOf(size)
-    }
-
-    private class ByteArrayList(initialCapacity: Int = 64) {
-        private var data = ByteArray(maxOf(initialCapacity, 8))
-        var size = 0
-            private set
-
-        fun add(value: Byte) {
-            if (size == data.size) data = data.copyOf(size * 2)
-            data[size++] = value
-        }
-
-        fun clear() {
-            size = 0
-        }
-
-        fun toArray(): ByteArray = data.copyOf(size)
     }
 }

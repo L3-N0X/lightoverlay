@@ -1,44 +1,37 @@
 package de.lenox.lightoverlay
 
 import kotlin.math.abs
-import kotlin.math.floor
 
 /**
- * Stateless, world-canonical geometric torch placement optimizer.
+ * Picks torch positions that light up all required dark floor (a set cover over simulated light), with as few
+ * torches as possible, spread evenly, and keeping the torches of the previous plan where they still make sense.
  *
- * Unlike a player-centred greedy set cover, this solver depends solely on world geometry and current lighting —
- * never on player position, heading, or past plan history — so suggestions remain rock-solid as the player moves
- * and return identically whenever the player revisits an area.
+ * Targets are dark floor blocks. The *required* ones have to end up lit: the core area of the plan, and everything a
+ * kept torch lights (so a kept torch never loses the floor it was planned for). The others (the halo around the core)
+ * don't have to be lit, but lighting them is worth something, as they are next to be planned: that pushes torches at
+ * the edge of the core outwards instead of hugging it.
  *
- * Pipeline:
- * 1. **Unit propagation**: immediately picks candidates that are the sole way to light a core dark block.
- * 2. **Exact 1-torch components**: any isolated dark pocket coverable by a single torch gets its exact optimal
- *    central, open, highest-margin spot.
- * 3. **Frontier-weighted incremental greedy**: grows outward from the existing world-light frontier (or from
- *    world-canonical peaks when completely dark), rewarding candidates that pack flush against the lit boundary
- *    without creating dark slivers, while breaking flat-terrain ties with the optimal world-space Lee lattice.
- * 4. **Local search polish** (all strictly preserving 100% core coverage):
- *    - `1 -> 0` redundancy pruning
- *    - `2 -> 1` pairwise merge (eliminates adjacent redundant pairs)
- *    - `3 -> 2` filler absorption (rearranges gap-plus-filler triples into clean pairs)
- *    - `2 -> 2` close-pair untangling (separates cross-assigned nearby pairs)
- *    - `1 -> 1` centroidal Voronoi relaxation (centres torches in rooms/corridors, keeps them off walls,
- *      balances spacing, and preserves halo coverage so boundary torches never drift inward)
+ * 1. **Kept torches** (the previous plan) are placed first and stay where they are.
+ * 2. **Construction**: repeatedly takes the dark floor that is hardest to light well, the target whose best torch
+ *    lights the least new floor (a nook, a gap between lit areas, the dead end of a tunnel), among those bordering
+ *    lit floor if there are any, so the light grows out from what is already lit without leaving gaps behind. It gets
+ *    the torch that lights it and the most other dark floor, packed flush against the light that is already there.
+ * 3. **Reduction**: groups of 2 or 3 neighbouring torches are replaced by 1 or 2 where that still lights everything
+ *    required, and torches that light nothing on their own are removed. Kept torches take part too, as saving a torch
+ *    is always worth moving one.
+ * 4. **Relaxation** (new torches only): every torch moves to the spot that best lights the floor it is the brightest
+ *    light for (maximising the darkest of those floor blocks, then their average), as long as all of them stay lit.
+ *    That spreads the torches evenly, centres them in rooms and tunnels, and leaves slack, so a torch placed a block
+ *    off doesn't open a gap.
  */
 object TorchOptimizer {
     /**
-     * A valid floor position where a torch can be placed.
+     * A floor block where a torch can be placed.
      *
-     * @param cell snapshot cell index
-     * @param x world X coordinate
-     * @param y world Y coordinate
-     * @param z world Z coordinate
-     * @param covers dark target ids (core `[0, coreTargetCount)` and halo `[coreTargetCount, totalTargetCount)`)
-     *   that a torch here would light up
-     * @param lights light level delivered to each corresponding target in [covers]
-     * @param coreCount how many targets in [covers] are core targets (`id < coreTargetCount`)
-     * @param openness floor openness / wall & ledge clearance in `[0f, 1f]`
-     * @param latticeScore proximity to the canonical world-space Lee diamond lattice in `[0f, 1f]`
+     * @param covers ids of the dark targets a torch here would light up to at least the minimum light level, sorted
+     * @param lights the light level it brings each of [covers] to
+     * @param openness how open the floor around it is, in `[0, 1]`: prefers open ground over wall edges and crawlspaces
+     * @param truncated whether its light reaches the edge of the snapshot, so it may light more than [covers] shows
      */
     class Candidate(
         val cell: Int,
@@ -47,853 +40,768 @@ object TorchOptimizer {
         val z: Int,
         val covers: IntArray,
         val lights: ByteArray,
-        val coreCount: Int,
         val openness: Float,
-        val latticeScore: Float,
-        /** True if this candidate's light reaches the horizontal boundary of the snapshot with light to spare. */
-        val truncated: Boolean = false
+        val truncated: Boolean
     )
 
     /**
-     * Reward per uncovered frontier block in greedy construction.
-     * Sized to overcome the small centreline overlap needed to pack diamonds flush along 1..7-wide corridors without
-     * leaving dark wall slivers, while keeping exact zero-overlap Lee packing optimal on open plains.
+     * @param candidates every position a torch could go, including the [kept] ones
+     * @param targetCells the snapshot cell of every target (cell order is world order: x, then z, then y)
+     * @param targetX the world x of every target, [targetY] and [targetZ] alike
+     * @param coreCount targets `0 until coreCount` are the core: they have to be lit
+     * @param litAdjacent per target, whether it borders floor that is already lit
+     * @param neighborStart CSR offsets into [neighbors] (size `targetCount + 1`)
+     * @param neighbors per target, the targets on floor next to it (where a mob could walk to)
+     * @param reach how far a torch's light reaches on flat ground
+     * @param anchors positions (x, y, z triples) of the light sources already standing, new torches line up with them
+     * @param kept candidate indices of the torches of the previous plan
+     * @param maxTorches upper bound on the torches to plan, kept ones included
      */
-    private const val FRONTIER_WEIGHT = 3.5f
-
-    /** Reward for open, walkable floor over walls, corners, and 1-block pillars. */
-    private const val OPENNESS_WEIGHT = 0.80f
-
-    /** Gentle world-space Lee lattice preference (< FRONTIER_WEIGHT so it never creates gaps in tunnels). */
-    private const val LATTICE_WEIGHT = 0.25f
-
-    /** Per-target weight for preserving uncovered halo coverage during local search (prevents inward boundary drift). */
-    private const val HALO_WEIGHT = 1.0f
-
-    /** Per-block spacing reward (saturated once torches are comfortably apart so room torches stay centred). */
-    private const val SPACING_WEIGHT = 0.20f
-
-    /** Extra penalty per block when two torches are closer than the comfortable minimum distance. */
-    private const val CLUMP_PENALTY = 1.5f
-
-    /** Centrality weights on a torch's unique core targets during placement polish. */
-    private const val MIN_LIGHT_WEIGHT = 0.45f
-    private const val AVG_LIGHT_WEIGHT = 0.35f
-
-    /** Float comparison tolerance so rounding noise never affects deterministic tie-breaking. */
-    private const val SCORE_EPS = 1e-4f
-
-    /** Deterministic upper bounds on local search iterations to keep worst-case runtime tightly bounded. */
-    private const val MAX_ABSORB_CHECKS = 48
-    private const val MAX_ABSORB_ACCEPT = 16
-    private const val TOP_FIRST_CANDIDATES = 16
-    private const val POLISH_ROUNDS = 2
-    private const val LOW_UNIQUE_THRESHOLD = 120
-    /** Max halo targets a merge/absorb may drop; prevents boundary-induced shifts by abandoning outer halo floor. */
-    private const val HALO_DROP_TOLERANCE = 8
-
-    /**
-     * Alignment score in `[0f, 1f]` of world column ([x], [z]) with the canonical Lee diamond lattice for [reach].
-     *
-     * On flat ground, Manhattan diamonds of radius `r = reach` tile the plane with zero overlap and zero gaps on the
-     * lattice generated by `(r, r + 1)` and `(r + 1, -r)` (determinant `2r^2 + 2r + 1`). Every lattice point scores
-     * `1f`, smoothly decreasing with Manhattan distance to the nearest lattice point.
-     */
-    fun leeLatticeScore(x: Int, z: Int, reach: Int): Float {
-        if (reach <= 0) return 0f
-        val r = reach.toLong()
-        val r1 = r + 1L
-        val det = (2L * r * r + 2L * r + 1L).toDouble()
-        val lx = x.toLong()
-        val lz = z.toLong()
-        val u = (r * lx + r1 * lz) / det
-        val v = (r1 * lx - r * lz) / det
-        val u0 = floor(u).toLong()
-        val v0 = floor(v).toLong()
-
-        var bestDist = Long.MAX_VALUE
-        for (du in 0L..1L) {
-            val i = u0 + du
-            for (dv in 0L..1L) {
-                val j = v0 + dv
-                val px = i * r + j * r1
-                val pz = i * r1 - j * r
-                val dist = abs(lx - px) + abs(lz - pz)
-                if (dist < bestDist) bestDist = dist
-            }
-        }
-        return (1f - bestDist.toFloat() / reach.toFloat()).coerceIn(0f, 1f)
-    }
-
-    /**
-     * Computes an optimized set of torch placements covering all coverable core targets (`0 until coreTargetCount`).
-     *
-     * @param candidates valid torch placement candidates covering at least one core target
-     * @param coreTargetCount number of required core dark floor targets (`0 until coreTargetCount`)
-     * @param totalTargetCount total dark floor targets including halo context (`coreTargetCount until totalTargetCount`)
-     * @param worldLitAdjacent per target, whether it borders already-lit world floor
-     * @param neighborStart CSR offsets into [neighbors] for floor-adjacent targets (length `totalTargetCount + 1`)
-     * @param neighbors flat list of floor-adjacent target ids
-     * @param reach horizontal/3D Manhattan light reach (`emission - minLight`)
-     * @param maxPicks maximum number of torches to pick
-     */
-    fun solve(
-        candidates: List<Candidate>,
-        coreTargetCount: Int,
-        totalTargetCount: Int,
-        worldLitAdjacent: BooleanArray,
-        neighborStart: IntArray,
-        neighbors: IntArray,
-        reach: Int,
-        maxPicks: Int
-    ): List<Candidate> {
-        if (candidates.isEmpty() || coreTargetCount == 0 || maxPicks <= 0) return emptyList()
-        return Solver(
-            candidates, coreTargetCount, totalTargetCount,
-            worldLitAdjacent, neighborStart, neighbors,
-            maxOf(reach, 1), maxPicks
-        ).run()
-    }
-
-    private class Solver(
-        private val candidates: List<Candidate>,
-        private val coreTargetCount: Int,
-        private val totalTargetCount: Int,
-        private val worldLitAdjacent: BooleanArray,
-        private val neighborStart: IntArray,
-        private val neighbors: IntArray,
-        private val reach: Int,
-        private val maxPicks: Int
+    class Problem(
+        val candidates: List<Candidate>,
+        val targetCells: IntArray,
+        val targetX: IntArray,
+        val targetY: IntArray,
+        val targetZ: IntArray,
+        val coreCount: Int,
+        val litAdjacent: BooleanArray,
+        val neighborStart: IntArray,
+        val neighbors: IntArray,
+        val minLight: Int,
+        val reach: Int,
+        val anchors: IntArray,
+        val kept: IntArray,
+        val maxTorches: Int
     ) {
-        private val coverIndex = CoverIndex(candidates, totalTargetCount)
-        private val coverCount = IntArray(totalTargetCount)
-        private val chosen = ArrayList<Int>()
+        val targetCount get() = targetCells.size
+    }
+
+    /** Value of lighting a required target, and of lighting a halo target, in construction. */
+    private const val REQUIRED_WEIGHT = 10
+    private const val HALO_WEIGHT = 10
+
+    /**
+     * Construction score: [SCORE_SCALE] per weight unit of new floor lit, so 100 per required block. Tie-breakers:
+     * per dark block lit that borders lit floor (packs torches flush), and for open floor.
+     */
+    private const val SCORE_SCALE = 10
+    private const val CONTACT_WEIGHT = 60
+    private const val OPENNESS_WEIGHT = 80
+
+    /**
+     * Construction bonus for lining up with the Lee lattice of the torches around (minus this much per block off it,
+     * down to 0). On flat ground that lattice tiles the floor perfectly, and torches that each follow a neighbour
+     * but pick different ones of the two mirror-image lattices leave single dark blocks where those meet.
+     */
+    private const val LATTICE_WEIGHT = 150
+
+    /**
+     * Construction looks ahead for the best this many torches: how well the dark floor left next to their light can
+     * still be lit (in weight units, so a stranded block costs up to [STRANDED_CAP] / [REQUIRED_WEIGHT] blocks).
+     */
+    private const val LOOKAHEAD_OPTIONS = 6
+
+    /**
+     * Dark floor whose best torch would light less than this (weight units) is an orphan: first try to move a torch
+     * up to [NUDGE_SLACK] blocks beyond the reach from it so it lights it, instead of adding a nearly useless one.
+     */
+    private const val ORPHAN_GAIN = 600
+    private const val NUDGE_SLACK = 3
+    private const val STRANDED_CAP = 1200
+
+    /** How much the lookahead's stranded floor gain counts against a torch's own score (times [SCORE_SCALE]). */
+    private const val STRANDED_WEIGHT = 2
+    private const val LATTICE_FALLOFF = 75
+
+    /** Relaxation score: darkest floor counts this much more than the average light. */
+    private const val MIN_LIGHT_WEIGHT = 4f
+    private const val RELAX_OPENNESS_WEIGHT = 0.6f
+
+    /** Relaxation: value of every halo block that a move newly lights (pushes edge torches outwards). */
+    private const val RELAX_HALO_WEIGHT = 0.01f
+    private const val RELAX_ROUNDS = 6
+    private const val EPS = 1e-4f
+
+    /** Candidates tried as the first torch when looking for a pair. */
+    private const val PAIR_FIRST_CANDIDATES = 24
+
+    /** Upper bound on accepted reductions, to bound the runtime. */
+    private const val MAX_REDUCTIONS = 64
+
+
+    /** @return candidate indices of the chosen torches: the kept ones still needed, then the new ones */
+    fun solve(problem: Problem): IntArray {
+        if (problem.candidates.isEmpty() || problem.maxTorches <= 0) return IntArray(0)
+        return Solver(problem).run()
+    }
+
+    private class Solver(p: Problem) {
+        private val candidates = p.candidates
+        private val targetCells = p.targetCells
+        private val tx = p.targetX
+        private val ty = p.targetY
+        private val tz = p.targetZ
+        private val targetCount = p.targetCount
+        private val litAdjacent = p.litAdjacent
+        private val neighborStart = p.neighborStart
+        private val neighbors = p.neighbors
+        private val minLight = p.minLight
+        private val reach = p.reach
+        private val maxTorches = p.maxTorches
+
+        private val index = CoverIndex(candidates, targetCount)
+        private val sticky = BooleanArray(candidates.size)
         private val isChosen = BooleanArray(candidates.size)
+        private val chosen = ArrayList<Int>()
+        private val coverCount = IntArray(targetCount)
 
-        // Incremental greedy state.
-        private val uncoveredTotal = IntArray(candidates.size) { candidates[it].covers.size }
-        private val uncoveredCore = IntArray(candidates.size) { candidates[it].coreCount }
-        private val frontier = BooleanArray(totalTargetCount)
-        private val frontierHits = IntArray(candidates.size)
+        /** Targets that have to stay lit: the core, plus everything a kept torch lights. */
+        private val required = BooleanArray(targetCount) { it < p.coreCount }
 
-        // Reusable scratch buffers for fast subset coverage tests.
-        private val targetStamp = IntArray(totalTargetCount)
-        private var currentStamp = 0
+        /** Weighted dark floor each candidate would light that no chosen torch lights yet. */
+        private val gain = IntArray(candidates.size)
 
-        fun run(): List<Candidate> {
-            // Seed frontier from dark floor directly adjacent to existing world light.
-            for (t in 0 until totalTargetCount) {
-                if (worldLitAdjacent[t]) markFrontier(t)
+        private val stamp = IntArray(targetCount)
+        private var stampValue = 0
+
+        /** Construction weight per target. */
+        private val weights = IntArray(targetCount)
+
+        init {
+            for (k in p.kept) {
+                sticky[k] = true
+                for (t in candidates[k].covers) required[t] = true
             }
-
-            // Phase 1: Unit propagation — core targets covered by only a single candidate.
-            pickForcedCandidates()
-
-            // Phase 2: Exact single-torch connected components.
-            solveSingleTorchComponents()
-
-            // Phase 3: Frontier-weighted incremental greedy for remaining multi-torch components.
-            runFrontierGreedy()
-
-            // Phase 4: Coverage-preserving local search optimization.
-            if (chosen.size > 1) {
-                pruneRedundant()
-                mergePairs()
-                absorbTriples()
-                untangleClosePairs()
+            for (t in 0 until targetCount) weights[t] = if (required[t]) REQUIRED_WEIGHT else HALO_WEIGHT
+            for (c in candidates.indices) {
+                var g = 0
+                for (t in candidates[c].covers) g += weight(t)
+                gain[c] = g
             }
-            if (chosen.isNotEmpty()) {
-                polishPlacements()
-                if (chosen.size > 1) pruneRedundant()
-            }
-
-            return chosen.map { candidates[it] }
+            for (k in p.kept) add(k)
         }
 
-        private fun markFrontier(target: Int) {
-            if (frontier[target] || coverCount[target] > 0) return
-            frontier[target] = true
-            coverIndex.forEach(target) { c -> frontierHits[c]++ }
+        fun run(): IntArray {
+            construct()
+            prune()
+            reduce()
+            untangle()
+            relax()
+            prune()
+            // Kept torches first, in their old order, then the new ones in world order.
+            val kept = chosen.filter { sticky[it] }
+            val fresh = chosen.filter { !sticky[it] }.sortedWith { a, b -> compareWorldPos(candidates[a], candidates[b]) }
+            return (kept + fresh).toIntArray()
         }
 
-        /** Picks candidate [candIdx] during the constructive phases, keeping incremental greedy counters in sync. */
-        private fun pickConstructive(candIdx: Int) {
-            if (isChosen[candIdx]) return
-            isChosen[candIdx] = true
-            chosen.add(candIdx)
-            val cand = candidates[candIdx]
-            for (t in cand.covers) {
-                val prev = coverCount[t]++
-                if (prev == 0) {
-                    val wasFrontier = frontier[t]
-                    if (wasFrontier) frontier[t] = false
-                    val isCore = t < coreTargetCount
-                    coverIndex.forEach(t) { c ->
-                        uncoveredTotal[c]--
-                        if (isCore) uncoveredCore[c]--
-                        if (wasFrontier) frontierHits[c]--
-                    }
-                    // Adjacent uncovered dark floor becomes the new lit frontier.
-                    for (k in neighborStart[t] until neighborStart[t + 1]) {
-                        val nb = neighbors[k]
-                        if (coverCount[nb] == 0 && !frontier[nb]) markFrontier(nb)
-                    }
+        private fun weight(t: Int) = weights[t]
+
+        // ---- Bookkeeping ----
+
+        private fun add(c: Int) {
+            isChosen[c] = true
+            chosen.add(c)
+            for (t in candidates[c].covers) {
+                if (coverCount[t]++ == 0) {
+                    val w = weight(t)
+                    index.forEach(t) { other -> gain[other] -= w }
                 }
             }
         }
 
-        private fun pickForcedCandidates() {
-            for (t in 0 until coreTargetCount) {
-                if (chosen.size >= maxPicks) return
-                if (coverCount[t] > 0) continue
-                if (coverIndex.count(t) == 1) {
-                    pickConstructive(coverIndex.first(t))
+        private fun remove(c: Int) {
+            isChosen[c] = false
+            chosen.remove(c)
+            for (t in candidates[c].covers) {
+                if (--coverCount[t] == 0) {
+                    val w = weight(t)
+                    index.forEach(t) { other -> gain[other] += w }
                 }
             }
+        }
+
+        private fun isFrontier(t: Int): Boolean {
+            if (litAdjacent[t]) return true
+            for (k in neighborStart[t] until neighborStart[t + 1]) if (coverCount[neighbors[k]] > 0) return true
+            return false
+        }
+
+        // ---- Construction ----
+
+        private fun construct() {
+            val frontier = IntArrayList()
+            val isFrontier = BooleanArray(targetCount)
+            while (chosen.size < maxTorches) {
+                frontier.clear()
+                var anyDark = false
+                for (t in 0 until targetCount) {
+                    isFrontier[t] = false
+                    if (coverCount[t] > 0 || index.count(t) == 0) continue
+                    if (isFrontier(t)) {
+                        isFrontier[t] = true
+                        if (required[t]) frontier.add(t)
+                    }
+                    if (required[t]) anyDark = true
+                }
+                if (!anyDark) return
+                if (frontier.size == 0) {
+                    // Nothing lit next to the dark floor: start from scratch anywhere.
+                    for (t in 0 until targetCount) {
+                        if (required[t] && coverCount[t] == 0 && index.count(t) > 0) frontier.add(t)
+                    }
+                }
+
+                // The dark floor whose best torch lights the least: the one that is hardest to light well.
+                var target = -1
+                var targetBest = Int.MAX_VALUE
+                for (i in 0 until frontier.size) {
+                    val t = frontier[i]
+                    var best = 0
+                    index.forEach(t) { c -> if (!isChosen[c] && gain[c] > best) best = gain[c] }
+                    if (best < targetBest || (best == targetBest && tieBreakTarget(t, target))) {
+                        target = t
+                        targetBest = best
+                    }
+                }
+
+                // Floor that only a nearly useless torch could still light: rather move a torch next to it a bit.
+                if (targetBest < ORPHAN_GAIN && nudgeOver(target)) continue
+
+                // The torch lighting it that lights the most other dark floor, flush against the light already there,
+                // and doesn't strand dark floor next to its light that only a nearly useless torch could still light.
+                val options = ArrayList<LongArray>()
+                index.forEach(target) { c ->
+                    if (isChosen[c]) return@forEach
+                    val cand = candidates[c]
+                    var contact = 0
+                    for (t in cand.covers) if (isFrontier[t]) contact++
+                    val score = gain[c] * SCORE_SCALE + CONTACT_WEIGHT * contact +
+                        (OPENNESS_WEIGHT * cand.openness).toInt() + latticeBonus(cand)
+                    options.add(longArrayOf(score.toLong(), c.toLong()))
+                }
+                options.sortWith { a, b ->
+                    if (a[0] != b[0]) b[0].compareTo(a[0]) else compareWorldPos(candidates[a[1].toInt()], candidates[b[1].toInt()])
+                }
+                var pick = -1
+                var pickScore = Long.MIN_VALUE
+                for (k in 0 until minOf(LOOKAHEAD_OPTIONS, options.size)) {
+                    val c = options[k][1].toInt()
+                    val score = options[k][0] + (SCORE_SCALE * STRANDED_WEIGHT).toLong() * strandedGain(c)
+                    if (score > pickScore) {
+                        pick = c
+                        pickScore = score
+                    }
+                }
+                if (pick < 0) return
+                add(pick)
+            }
+        }
+
+        private val anchorX = IntArray(p.anchors.size / 3) { p.anchors[3 * it] }
+        private val anchorY = IntArray(p.anchors.size / 3) { p.anchors[3 * it + 1] }
+        private val anchorZ = IntArray(p.anchors.size / 3) { p.anchors[3 * it + 2] }
+
+        /**
+         * [LATTICE_WEIGHT] minus [LATTICE_FALLOFF] per block that [c] is off the Lee lattice of the closest light
+         * sources around it (chosen torches and [Problem.anchors] within lattice-neighbour distance), or of the
+         * world origin if there are none, so the first torches in a dark area always line up the same way.
+         */
+        private fun latticeBonus(c: Candidate): Int {
+            val near = 2 * reach + 3
+            var best = Int.MAX_VALUE
+            var any = false
+            fun consider(x: Int, y: Int, z: Int) {
+                if (abs(c.x - x) + abs(c.z - z) > near || abs(c.y - y) > reach) return
+                any = true
+                best = minOf(best, latticeOffset(c.x - x, c.z - z, reach))
+            }
+            for (o in chosen) consider(candidates[o].x, candidates[o].y, candidates[o].z)
+            for (i in anchorX.indices) consider(anchorX[i], anchorY[i], anchorZ[i])
+            if (!any) best = latticeOffset(c.x, c.z, reach)
+            return maxOf(0, LATTICE_WEIGHT - LATTICE_FALLOFF * best)
         }
 
         /**
-         * Finds connected components of remaining uncovered core targets. Any component that can be fully covered
-         * by a single candidate is solved immediately with the exact optimal placement (central, open, high margin).
+         * Tries to move one chosen torch close to [orphan] so that it lights the orphan too, besides all the
+         * required floor that only it lit. Returns whether that worked.
          */
-        private fun solveSingleTorchComponents() {
-            var maxCoreCovers = 0
-            for (c in candidates) {
-                if (c.coreCount > maxCoreCovers) maxCoreCovers = c.coreCount
-            }
-            if (maxCoreCovers == 0) return
-
-            val visitedTarget = BooleanArray(coreTargetCount)
-            val visitedCand = BooleanArray(candidates.size)
-            val queue = IntArray(coreTargetCount)
-            val compTargets = IntArrayList()
-
-            for (start in 0 until coreTargetCount) {
-                if (chosen.size >= maxPicks) return
-                if (visitedTarget[start] || coverCount[start] > 0 || coverIndex.count(start) == 0) continue
-
-                // BFS over uncovered core targets linked via shared candidates.
-                var head = 0
-                var tail = 0
-                visitedTarget[start] = true
-                queue[tail++] = start
-                compTargets.clear()
-                var tooBig = false
-
-                while (head < tail) {
-                    val t = queue[head++]
-                    if (!tooBig) {
-                        compTargets.add(t)
-                        if (compTargets.size > maxCoreCovers) tooBig = true
-                    }
-                    coverIndex.forEach(t) { c ->
-                        if (!visitedCand[c]) {
-                            visitedCand[c] = true
-                            for (nt in candidates[c].covers) {
-                                if (nt < coreTargetCount && !visitedTarget[nt] && coverCount[nt] == 0) {
-                                    visitedTarget[nt] = true
-                                    queue[tail++] = nt
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (tooBig || compTargets.size == 0) continue
-                val best = findBestSingleCover(compTargets.data, compTargets.size)
-                if (best >= 0) pickConstructive(best)
-            }
-        }
-
-        private fun runFrontierGreedy() {
-            while (chosen.size < maxPicks) {
-                var bestIdx = -1
-                var bestScore = Float.NEGATIVE_INFINITY
-                for (i in candidates.indices) {
-                    if (isChosen[i] || uncoveredCore[i] <= 0) continue
-                    val c = candidates[i]
-                    val score = uncoveredTotal[i].toFloat() +
-                        FRONTIER_WEIGHT * frontierHits[i] +
-                        OPENNESS_WEIGHT * c.openness +
-                        LATTICE_WEIGHT * c.latticeScore
-                    if (isBetter(score, c, bestScore, if (bestIdx >= 0) candidates[bestIdx] else null)) {
-                        bestIdx = i
-                        bestScore = score
-                    }
-                }
-                if (bestIdx < 0) break
-                pickConstructive(bestIdx)
-            }
-        }
-
-        // ---- Local search helpers (coverCount + chosen only) ----
-
-        private fun addTorch(candIdx: Int) {
-            isChosen[candIdx] = true
-            for (t in candidates[candIdx].covers) coverCount[t]++
-        }
-
-        private fun removeTorch(candIdx: Int) {
-            isChosen[candIdx] = false
-            for (t in candidates[candIdx].covers) coverCount[t]--
-        }
-
-        private fun uniqueCoreCount(candIdx: Int): Int {
-            var count = 0
-            for (t in candidates[candIdx].covers) {
-                if (t < coreTargetCount && coverCount[t] == 1) count++
-            }
-            return count
-        }
-
-        private fun sortChosenDeterministically() {
-            chosen.sortWith { a, b -> compareWorldPos(candidates[a], candidates[b]) }
-        }
-
-        /** Pass 4A: removes any torch whose core targets are all already covered by other chosen torches. */
-        private fun pruneRedundant() {
-            val order = chosen.sortedWith(
-                compareBy<Int> { uniqueCoreCount(it) }
+        private fun nudgeOver(orphan: Int): Boolean {
+            val near = chosen.filter {
+                val c = candidates[it]
+                !(sticky[it] && c.truncated) &&
+                    abs(c.x - tx[orphan]) + abs(c.y - ty[orphan]) + abs(c.z - tz[orphan]) <= reach + NUDGE_SLACK
+            }.sortedWith(
+                compareBy<Int> { abs(candidates[it].x - tx[orphan]) + abs(candidates[it].y - ty[orphan]) + abs(candidates[it].z - tz[orphan]) }
                     .thenComparator { a, b -> compareWorldPos(candidates[a], candidates[b]) }
             )
-            var removedAny = false
-            for (candIdx in order) {
-                if (!isChosen[candIdx]) continue
-                var redundant = true
-                for (t in candidates[candIdx].covers) {
-                    if (t < coreTargetCount && coverCount[t] <= 1) {
-                        redundant = false
-                        break
-                    }
+            for (k in near) {
+                remove(k)
+                val need = uncoveredRequired(intArrayOf(k))
+                need.add(orphan)
+                val moved = if (fitsOne(need)) findSingle(need) else -1
+                if (moved >= 0) {
+                    add(moved)
+                    sticky[moved] = false
+                    return true
                 }
-                if (redundant) {
-                    removeTorch(candIdx)
-                    removedAny = true
-                }
+                add(k)
             }
-            if (removedAny) chosen.removeAll { !isChosen[it] }
+            return false
         }
 
-        /** Pass 4B: replaces any pair of nearby torches whose combined unique core floor fits under 1 torch. */
-        private fun mergePairs() {
-            val maxHoriz = 2 * reach + 2
-            val maxVert = 2 * reach
-            val unique = IntArrayList()
-            var merged = true
-            while (merged && chosen.size > 1) {
-                merged = false
-                sortChosenDeterministically()
-                outer@ for (i in 0 until chosen.size) {
-                    val idxA = chosen[i]
-                    val a = candidates[idxA]
-                    for (j in i + 1 until chosen.size) {
-                        val idxB = chosen[j]
-                        val b = candidates[idxB]
-                        if (abs(a.x - b.x) + abs(a.z - b.z) > maxHoriz || abs(a.y - b.y) > maxVert) continue
+        /**
+         * With [c] chosen, the most the best torch could still newly light for the worst-off dark floor right next
+         * to its light, capped at [STRANDED_CAP]. Low means picking [c] strands that floor: lighting it later takes a
+         * torch that lights hardly anything else.
+         */
+        private fun strandedGain(c: Int): Int {
+            add(c)
+            val s = ++stampValue
+            var worst = STRANDED_CAP
+            for (t in candidates[c].covers) {
+                for (k in neighborStart[t] until neighborStart[t + 1]) {
+                    val r = neighbors[k]
+                    if (stamp[r] == s || coverCount[r] > 0 || index.count(r) == 0) continue
+                    stamp[r] = s
+                    var best = 0
+                    index.forEach(r) { o -> if (!isChosen[o] && gain[o] > best) best = gain[o] }
+                    if (best < worst) worst = best
+                }
+            }
+            remove(c)
+            return worst
+        }
 
-                        removeTorch(idxA)
-                        removeTorch(idxB)
-                        collectUncoveredCore(unique, a.covers, b.covers)
-                        val oldHalo = countPairHalo(a, b)
+        /** Whether target [a] goes before [b] among equally hard ones: fewer candidates, then world order. */
+        private fun tieBreakTarget(a: Int, b: Int): Boolean {
+            if (b < 0) return true
+            val da = index.count(a)
+            val db = index.count(b)
+            if (da != db) return da < db
+            return targetCells[a] < targetCells[b]
+        }
 
-                        if (unique.size == 0) {
-                            if (oldHalo <= HALO_DROP_TOLERANCE) {
-                                chosen.removeAt(j)
-                                chosen.removeAt(i)
-                                merged = true
-                                break@outer
-                            }
-                            addTorch(idxA)
-                            addTorch(idxB)
-                            continue
-                        }
-                        val replacement = findBestSingleCover(unique.data, unique.size)
-                        if (replacement >= 0 && countSingleHalo(candidates[replacement]) >= oldHalo - HALO_DROP_TOLERANCE) {
-                            chosen.removeAt(j)
-                            chosen[i] = replacement
-                            addTorch(replacement)
-                            merged = true
+        // ---- Reduction ----
+
+        /** Removes torches that light no required floor on their own (the emptiest first). */
+        private fun prune() {
+            val order = chosen.sortedWith(
+                compareBy<Int> { uniqueRequired(it) }.thenBy { if (sticky[it]) 1 else 0 }
+                    .thenComparator { a, b -> compareWorldPos(candidates[a], candidates[b]) }
+            )
+            for (c in order) {
+                if (sticky[c] && candidates[c].truncated) continue
+                if (uniqueRequired(c) == 0) remove(c)
+            }
+        }
+
+        private fun uniqueRequired(c: Int): Int {
+            var n = 0
+            for (t in candidates[c].covers) if (required[t] && coverCount[t] == 1) n++
+            return n
+        }
+
+        /**
+         * Replaces 2 neighbouring torches by 1, or 3 by 2, wherever the replacement still lights all the required
+         * floor they lit and doesn't give up much more halo than a torch is worth.
+         */
+        private fun reduce() {
+            val reachable = 2 * reach + 2
+            var accepted = 0
+            var improved = true
+            while (improved && accepted < MAX_REDUCTIONS && chosen.size > 1) {
+                improved = false
+                val order = chosen.sortedWith { a, b -> compareWorldPos(candidates[a], candidates[b]) }
+                outer@ for (f in order) {
+                    if (!isChosen[f] || (sticky[f] && candidates[f].truncated)) continue
+                    val fc = candidates[f]
+                    val near = chosen.filter {
+                        it != f && !(sticky[it] && candidates[it].truncated) && distance(fc, candidates[it]) <= reachable
+                    }.sortedWith(
+                        compareBy<Int> { distance(fc, candidates[it]) }
+                            .thenComparator { a, b -> compareWorldPos(candidates[a], candidates[b]) }
+                    )
+                    if (near.isEmpty()) continue
+                    // 2 -> 1 with the closest neighbours first, then 3 -> 2.
+                    for (j in near.take(4)) {
+                        if (tryReplace(intArrayOf(f, j))) {
+                            accepted++
+                            improved = true
                             break@outer
                         }
-                        addTorch(idxA)
-                        addTorch(idxB)
                     }
-                }
-            }
-        }
-
-        /**
-         * Pass 4C: checks whether a focal torch (close to another torch or with small unique coverage) plus two
-         * nearby neighbours can be rearranged into just 2 torches (or 1), eliminating gap-filler clusters.
-         */
-        private fun absorbTriples() {
-            val neighborMaxDist = 2 * reach + 4
-            val closeThreshold = reach + 6
-            val unique = IntArrayList()
-            var accepted = 0
-            var totalChecks = 0
-
-            var improved = true
-            while (improved && chosen.size >= 3 && accepted < MAX_ABSORB_ACCEPT && totalChecks < MAX_ABSORB_CHECKS) {
-                improved = false
-                sortChosenDeterministically()
-
-                outer@ for (fi in 0 until chosen.size) {
-                    if (totalChecks >= MAX_ABSORB_CHECKS) break@outer
-                    val fIdx = chosen[fi]
-                    val f = candidates[fIdx]
-
-                    // Collect nearby neighbour torches sorted by distance.
-                    val near = ArrayList<Int>(8)
-                    var minNeighborDist = Int.MAX_VALUE
-                    for (ni in 0 until chosen.size) {
-                        if (ni == fi) continue
-                        val n = candidates[chosen[ni]]
-                        val d = manhattan(f, n)
-                        if (d < minNeighborDist) minNeighborDist = d
-                        if (d <= neighborMaxDist) near.add(ni)
-                    }
-                    if (near.size < 2) continue
-                    if (minNeighborDist > closeThreshold && uniqueCoreCount(fIdx) > LOW_UNIQUE_THRESHOLD) continue
-
-                    near.sortWith(
-                        compareBy<Int> { manhattan(f, candidates[chosen[it]]) }
-                            .thenComparator { a, b -> compareWorldPos(candidates[chosen[a]], candidates[chosen[b]]) }
-                    )
-                    val limit = minOf(near.size, 4)
-
-                    for (aPos in 0 until limit) {
-                        for (bPos in aPos + 1 until limit) {
-                            if (totalChecks >= MAX_ABSORB_CHECKS) break@outer
-                            totalChecks++
-                            val ai = near[aPos]
-                            val bi = near[bPos]
-                            val idxA = chosen[ai]
-                            val idxB = chosen[bi]
-
-                            removeTorch(fIdx)
-                            removeTorch(idxA)
-                            removeTorch(idxB)
-                            val candA = candidates[idxA]
-                            val candB = candidates[idxB]
-                            collectUncoveredCore(unique, f.covers, candA.covers, candB.covers)
-                            val oldHalo = countTripleHalo(f, candA, candB)
-
-                            val pair = if (unique.size == 0) {
-                                PairResult(-1, -1, 0f)
-                            } else {
-                                findBestDoubleCover(unique.data, unique.size)
-                            }
-                            val newHalo = when {
-                                pair == null -> -1
-                                pair.first < 0 -> 0
-                                pair.second < 0 -> countSingleHalo(candidates[pair.first])
-                                else -> countPairHalo(candidates[pair.first], candidates[pair.second])
-                            }
-                            if (pair != null && newHalo >= oldHalo - HALO_DROP_TOLERANCE) {
-                                // Remove indices in descending order so earlier indices stay valid.
-                                val removeIndices = intArrayOf(fi, ai, bi).apply { sort() }
-                                chosen.removeAt(removeIndices[2])
-                                chosen.removeAt(removeIndices[1])
-                                chosen.removeAt(removeIndices[0])
-                                if (pair.first >= 0) {
-                                    chosen.add(pair.first)
-                                    addTorch(pair.first)
-                                }
-                                if (pair.second >= 0 && pair.second != pair.first) {
-                                    chosen.add(pair.second)
-                                    addTorch(pair.second)
-                                }
-                                accepted++
-                                improved = true
-                                break@outer
-                            }
-                            addTorch(fIdx)
-                            addTorch(idxA)
-                            addTorch(idxB)
+                    val three = near.take(4)
+                    for (a in three.indices) for (b in a + 1 until three.size) {
+                        if (tryReplace(intArrayOf(f, three[a], three[b]))) {
+                            accepted++
+                            improved = true
+                            break@outer
                         }
                     }
                 }
             }
         }
 
-        /**
-         * Pass 4D: if two torches are still unusually close after merging and absorbing, re-partitions their
-         * combined unique floor cleanly into two well-separated torches if possible.
-         */
-        private fun untangleClosePairs() {
-            val veryClose = maxOf(4, reach / 2)
-            val unique = IntArrayList()
-            sortChosenDeterministically()
-            var removedAny = false
-            for (i in 0 until chosen.size) {
-                var idxA = chosen[i]
-                if (idxA < 0 || !isChosen[idxA]) continue
-                var a = candidates[idxA]
-                for (j in i + 1 until chosen.size) {
-                    val idxB = chosen[j]
-                    if (idxB < 0 || !isChosen[idxB]) continue
-                    val b = candidates[idxB]
-                    val currentDist = manhattan(a, b)
-                    if (currentDist > veryClose) continue
-
-                    removeTorch(idxA)
-                    removeTorch(idxB)
-                    collectUncoveredCore(unique, a.covers, b.covers)
-                    val currentHalo = countPairHalo(a, b)
-                    val pair = if (unique.size > 0) findBestDoubleCover(unique.data, unique.size) else null
-
-                    if (pair != null && pair.first >= 0 && pair.second < 0) {
-                        // A single torch now covers both!
-                        chosen[i] = pair.first
-                        chosen[j] = -1
-                        removedAny = true
-                        addTorch(pair.first)
-                        idxA = pair.first
-                        a = candidates[idxA]
-                        continue
-                    }
-                    if (pair != null && pair.second >= 0) {
-                        val c1 = candidates[pair.first]
-                        val c2 = candidates[pair.second]
-                        val newDist = manhattan(c1, c2)
-                        val newHalo = countPairHalo(c1, c2)
-                        if (newDist > currentDist + 1 && newHalo >= currentHalo - 4) {
-                            chosen[i] = pair.first
-                            chosen[j] = pair.second
-                            addTorch(pair.first)
-                            addTorch(pair.second)
-                            idxA = pair.first
-                            a = c1
-                            continue
-                        }
-                    }
-                    addTorch(idxA)
-                    addTorch(idxB)
-                }
+        /** Tries to replace [group] by one torch fewer. Leaves everything as it was if that doesn't work. */
+        private fun tryReplace(group: IntArray): Boolean {
+            val worth = torchWorth()
+            val haloBefore = haloOnlyLitBy(group)
+            for (c in group) remove(c)
+            val lost = uncoveredRequired(group)
+            val replacement: IntArray? = when {
+                lost.size == 0 -> IntArray(0)
+                group.size == 2 -> if (fitsOne(lost)) findSingle(lost).takeIf { it >= 0 }?.let { intArrayOf(it) } else null
+                else -> findPair(lost)
             }
-            if (removedAny) chosen.removeAll { it < 0 }
+            if (replacement != null) {
+                for (c in replacement) add(c)
+                val haloAfter = haloLitBy(replacement)
+                val saved = group.size - replacement.size
+                if (haloBefore - haloAfter <= saved * worth) return true
+                for (c in replacement) remove(c)
+            }
+            for (c in group) add(c)
+            return false
         }
 
         /**
-         * Pass 4E: Lloyd-style centroidal relaxation. Each torch slides to the highest-quality candidate that still
-         * covers all of its unique core floor, centering torches in rooms/corridors, moving them off walls,
-         * balancing spacing, and preserving halo coverage.
+         * Whether [need] could fit under one torch at all: a torch lights at most [reach] blocks away (taxicab), so
+         * in the rotated coordinates x + z and x - z the targets must span at most twice that.
          */
-        private fun polishPlacements() {
-            val unique = IntArrayList()
-            for (round in 0 until POLISH_ROUNDS) {
-                sortChosenDeterministically()
-                var changed = false
-                var removedAny = false
-
-                for (i in 0 until chosen.size) {
-                    val oldIdx = chosen[i]
-                    val old = candidates[oldIdx]
-                    // Don't let clipped core boundaries pull a snapshot-edge torch inward (which would ripple
-                    // back into interior torches), unless it is clumped too close to a neighbour.
-                    if (old.truncated && nearestChosenDist(old, excludeIdx = oldIdx) >= clumpThreshold()) continue
-                    removeTorch(oldIdx)
-                    collectUncoveredCore(unique, old.covers)
-
-                    if (unique.size == 0) {
-                        chosen[i] = -1
-                        removedAny = true
-                        changed = true
-                        continue
-                    }
-
-                    val bestIdx = findBestSingleCover(unique.data, unique.size)
-                    if (bestIdx >= 0 && bestIdx != oldIdx) {
-                        chosen[i] = bestIdx
-                        addTorch(bestIdx)
-                        changed = true
-                    } else {
-                        addTorch(oldIdx)
-                    }
-                }
-                if (removedAny) chosen.removeAll { it < 0 }
-                if (!changed) break
+        private fun fitsOne(need: IntArrayList): Boolean {
+            var minU = Int.MAX_VALUE
+            var maxU = Int.MIN_VALUE
+            var minV = Int.MAX_VALUE
+            var maxV = Int.MIN_VALUE
+            var minY = Int.MAX_VALUE
+            var maxY = Int.MIN_VALUE
+            for (i in 0 until need.size) {
+                val t = need[i]
+                val u = tx[t] + tz[t]
+                val v = tx[t] - tz[t]
+                if (u < minU) minU = u
+                if (u > maxU) maxU = u
+                if (v < minV) minV = v
+                if (v > maxV) maxV = v
+                if (ty[t] < minY) minY = ty[t]
+                if (ty[t] > maxY) maxY = ty[t]
             }
+            val span = 2 * reach
+            return maxU - minU <= span && maxV - minV <= span && maxY - minY <= span
         }
 
-        /**
-         * Finds the highest-scoring candidate (not currently chosen) that covers every target in
-         * `required[0 until requiredCount]`, or `-1` if no single candidate can.
-         */
-        private fun findBestSingleCover(required: IntArray, requiredCount: Int): Int {
-            if (requiredCount == 0) return -1
+        /** About half the floor a torch lights here on average: the halo worth giving up to save a torch. */
+        private fun torchWorth(): Int {
+            if (chosen.isEmpty()) return 0
+            var sum = 0
+            for (c in chosen) sum += candidates[c].covers.size
+            return sum / chosen.size / 2
+        }
 
-            // Stamp required targets and pick the rarest one as the candidate filter.
-            val stamp = ++currentStamp
-            var rarest = required[0]
-            var rarestCount = coverIndex.count(rarest)
-            for (i in 0 until requiredCount) {
-                val t = required[i]
-                targetStamp[t] = stamp
-                val count = coverIndex.count(t)
-                if (count < rarestCount) {
-                    rarest = t
-                    rarestCount = count
+        /** Halo targets lit by [group] and no other chosen torch. */
+        private fun haloOnlyLitBy(group: IntArray): Int {
+            val s = ++stampValue
+            var n = 0
+            for (c in group) for (t in candidates[c].covers) {
+                if (required[t] || stamp[t] == s) continue
+                stamp[t] = s
+                var others = coverCount[t]
+                for (g in group) if (covers(g, t)) others--
+                if (others == 0) n++
+            }
+            return n
+        }
+
+        /** Halo targets lit by [group] and no other chosen torch, with [group] chosen. */
+        private fun haloLitBy(group: IntArray): Int = haloOnlyLitBy(group)
+
+        private fun covers(c: Int, t: Int): Boolean = candidates[c].covers.binarySearch(t) >= 0
+
+        private fun uncoveredRequired(group: IntArray): IntArrayList {
+            val out = IntArrayList()
+            val s = ++stampValue
+            for (c in group) for (t in candidates[c].covers) {
+                if (required[t] && coverCount[t] == 0 && stamp[t] != s) {
+                    stamp[t] = s
+                    out.add(t)
                 }
             }
-            if (rarestCount == 0) return -1
+            return out
+        }
 
-            var bestIdx = -1
+        /** The best candidate (not chosen) that lights every target in [need], or -1. */
+        private fun findSingle(need: IntArrayList): Int {
+            val s = ++stampValue
+            var rarest = -1
+            for (i in 0 until need.size) {
+                val t = need[i]
+                stamp[t] = s
+                if (rarest < 0 || index.count(t) < index.count(rarest)) rarest = t
+            }
+            if (rarest < 0) return -1
+            var best = -1
             var bestScore = Float.NEGATIVE_INFINITY
-            coverIndex.forEach(rarest) { candIdx ->
-                if (isChosen[candIdx]) return@forEach
-                val c = candidates[candIdx]
-                if (c.coreCount < requiredCount) return@forEach
-
+            index.forEach(rarest) { c ->
+                if (isChosen[c]) return@forEach
+                val cand = candidates[c]
+                if (cand.covers.size < need.size) return@forEach
                 var matched = 0
-                var minLight = 16
-                var lightSum = 0
-                var haloUncovered = 0
-                val covers = c.covers
-                val lights = c.lights
-                for (k in covers.indices) {
-                    val t = covers[k]
-                    if (t < coreTargetCount) {
-                        if (targetStamp[t] == stamp) {
-                            matched++
-                            val l = lights[k].toInt()
-                            if (l < minLight) minLight = l
-                            lightSum += l
-                        }
+                var minL = 15
+                var newHalo = 0
+                for (k in cand.covers.indices) {
+                    val t = cand.covers[k]
+                    if (stamp[t] == s) {
+                        matched++
+                        val l = cand.lights[k].toInt()
+                        if (l < minL) minL = l
                     } else if (coverCount[t] == 0) {
-                        haloUncovered++
+                        newHalo++
                     }
                 }
-                if (matched != requiredCount) return@forEach
-
-                val avgLight = lightSum.toFloat() / requiredCount
-                val score = placementScore(c, haloUncovered, minLight, avgLight, extraOther = null)
-                if (isBetter(score, c, bestScore, if (bestIdx >= 0) candidates[bestIdx] else null)) {
-                    bestIdx = candIdx
+                if (matched != need.size) return@forEach
+                val score = newHalo * HALO_WEIGHT / 10f + minL * 2f + cand.openness
+                if (best < 0 || score > bestScore + EPS || (score > bestScore - EPS && compareWorldPos(cand, candidates[best]) < 0)) {
+                    best = c
                     bestScore = score
                 }
             }
-            return bestIdx
+            return best
         }
-
-        private class PairResult(val first: Int, val second: Int, val score: Float)
 
         /**
-         * Attempts to cover every target in `required[0 until requiredCount]` with at most 2 candidates.
-         * Returns the best pair (with `second = -1` if 1 candidate suffices), or null if 2 candidates can't cover it.
+         * Two candidates that together light every target in [need] (or one, if it can alone and [allowSingle]), the
+         * best by [score] (called with both added), or null.
          */
-        private fun findBestDoubleCover(required: IntArray, requiredCount: Int): PairResult? {
-            if (requiredCount == 0) return PairResult(-1, -1, 0f)
-
-            // First check if 1 torch already covers everything.
-            val single = findBestSingleCover(required, requiredCount)
-            if (single >= 0) return PairResult(single, -1, Float.POSITIVE_INFINITY)
-
-            // Pick the anchor target: lowest candidate degree, tie-broken by smallest target id (extreme corner).
-            val stampU = ++currentStamp
-            var anchor = required[0]
-            var anchorDeg = coverIndex.count(anchor)
-            for (i in 0 until requiredCount) {
-                val t = required[i]
-                targetStamp[t] = stampU
-                val deg = coverIndex.count(t)
-                if (deg < anchorDeg || (deg == anchorDeg && t < anchor)) {
-                    anchor = t
-                    anchorDeg = deg
-                }
+        private fun findPair(
+            need: IntArrayList,
+            allowSingle: Boolean = true,
+            score: (Int, Int) -> Float = ::pairScore
+        ): IntArray? {
+            if (allowSingle && fitsOne(need)) {
+                val single = findSingle(need)
+                if (single >= 0) return intArrayOf(single)
             }
-            if (anchorDeg == 0) return null
 
-            // Select the top-K candidates covering the anchor target by how much of `required` they cover.
-            val topIdx = IntArray(TOP_FIRST_CANDIDATES) { -1 }
-            val topScore = FloatArray(TOP_FIRST_CANDIDATES) { Float.NEGATIVE_INFINITY }
-            var topCount = 0
+            var anchor = -1
+            for (i in 0 until need.size) {
+                val t = need[i]
+                if (anchor < 0 || index.count(t) < index.count(anchor) ||
+                    (index.count(t) == index.count(anchor) && targetCells[t] < targetCells[anchor])
+                ) anchor = t
+            }
+            if (anchor < 0 || index.count(anchor) == 0) return null
 
-            coverIndex.forEach(anchor) { candIdx ->
-                if (isChosen[candIdx]) return@forEach
-                val c = candidates[candIdx]
+            // The candidates lighting the anchor that light the most of what is needed.
+            val s = ++stampValue
+            for (i in 0 until need.size) stamp[need[i]] = s
+            val firsts = ArrayList<Pair<Int, Int>>()
+            index.forEach(anchor) { c ->
+                if (isChosen[c]) return@forEach
                 var hits = 0
-                for (t in c.covers) {
-                    if (t < coreTargetCount && targetStamp[t] == stampU) hits++
-                }
-                val s = hits.toFloat() + OPENNESS_WEIGHT * c.openness + LATTICE_WEIGHT * c.latticeScore
-                var pos = topCount
-                if (pos == TOP_FIRST_CANDIDATES) {
-                    if (!isBetter(s, c, topScore[pos - 1], candidates[topIdx[pos - 1]])) return@forEach
-                    pos--
-                } else {
-                    topCount++
-                }
-                while (pos > 0 && isBetter(s, c, topScore[pos - 1], candidates[topIdx[pos - 1]])) {
-                    topIdx[pos] = topIdx[pos - 1]
-                    topScore[pos] = topScore[pos - 1]
-                    pos--
-                }
-                topIdx[pos] = candIdx
-                topScore[pos] = s
+                for (t in candidates[c].covers) if (stamp[t] == s) hits++
+                firsts.add(c to hits)
             }
+            firsts.sortWith(compareByDescending<Pair<Int, Int>> { it.second }
+                .thenComparator { a, b -> compareWorldPos(candidates[a.first], candidates[b.first]) })
 
-            val remaining = IntArrayList()
-            var bestPair: PairResult? = null
-
-            for (k in 0 until topCount) {
-                val c1Idx = topIdx[k]
-                val c1 = candidates[c1Idx]
-
-                // Mark targets covered by c1, then collect remaining uncovered targets of `required`.
-                val stampC1 = ++currentStamp
-                for (t in c1.covers) if (t < coreTargetCount) targetStamp[t] = stampC1
-                remaining.clear()
-                for (i in 0 until requiredCount) {
-                    val t = required[i]
-                    if (targetStamp[t] != stampC1) remaining.add(t)
+            var best: IntArray? = null
+            var bestScore = Float.NEGATIVE_INFINITY
+            val rest = IntArrayList()
+            for ((first, _) in firsts.take(PAIR_FIRST_CANDIDATES)) {
+                add(first)
+                rest.clear()
+                for (i in 0 until need.size) if (coverCount[need[i]] == 0) rest.add(need[i])
+                val second = if (fitsOne(rest)) findSingle(rest) else -1
+                if (second >= 0) {
+                    add(second)
+                    val value = score(first, second)
+                    remove(second)
+                    if (value > bestScore + EPS) {
+                        best = intArrayOf(first, second)
+                        bestScore = value
+                    }
                 }
-                if (remaining.size == 0) return PairResult(c1Idx, -1, Float.POSITIVE_INFINITY)
+                remove(first)
+            }
+            return best
+        }
 
-                // Temporarily add c1 to coverCount so c2's halo and spacing account for c1.
-                addTorch(c1Idx)
-                val c2Idx = findBestSingleCover(remaining.data, remaining.size)
-                removeTorch(c1Idx)
+        /** Taxicab distance from [c] to the closest other chosen torch, at most [cap]. */
+        private fun spacing(c: Int, cap: Int): Int {
+            val cand = candidates[c]
+            var best = cap
+            for (o in chosen) if (o != c) best = minOf(best, distance(cand, candidates[o]))
+            return best
+        }
 
-                if (c2Idx >= 0) {
-                    val c2 = candidates[c2Idx]
-                    val halo = countPairHalo(c1, c2)
-                    val dist = manhattan(c1, c2)
-                    val spacingCap = minOf(reach, 10)
-                    val clumpDist = clumpThreshold()
-                    val pairDist = minOf(dist, spacingCap).toFloat()
-                    val clump = if (dist < clumpDist) (clumpDist - dist) * CLUMP_PENALTY else 0f
-                    val score = halo * HALO_WEIGHT +
-                        pairDist * SPACING_WEIGHT - clump +
-                        OPENNESS_WEIGHT * (c1.openness + c2.openness) +
-                        LATTICE_WEIGHT * (c1.latticeScore + c2.latticeScore)
-                    if (isBetterPair(score, c1, c2, bestPair)) {
-                        bestPair = PairResult(c1Idx, c2Idx, score)
+        /**
+         * New torches cramped next to another one (closer than [clump]) are moved apart together with a new neighbour:
+         * the two are replaced by the pair lighting the same required floor that is spread the most.
+         */
+        private fun untangle() {
+            val clump = maxOf(4, reach / 2)
+            val cap = 2 * reach + 2
+            var accepted = 0
+            var changed = true
+            while (changed && accepted < MAX_REDUCTIONS) {
+                changed = false
+                val cramped = chosen.filter { !sticky[it] && spacing(it, cap) < clump }
+                    .sortedWith(compareBy<Int> { spacing(it, cap) }.thenComparator { a, b -> compareWorldPos(candidates[a], candidates[b]) })
+                outer@ for (a in cramped) {
+                    if (!isChosen[a]) continue
+                    val ca = candidates[a]
+                    val partners = chosen.filter { it != a && !sticky[it] && distance(ca, candidates[it]) <= cap }
+                        .sortedWith(compareBy<Int> { distance(ca, candidates[it]) }.thenComparator { x, y -> compareWorldPos(candidates[x], candidates[y]) })
+                    for (b in partners.take(4)) {
+                        val before = minOf(spacing(a, cap), spacing(b, cap))
+                        val haloBefore = haloOnlyLitBy(intArrayOf(a, b))
+                        remove(a)
+                        remove(b)
+                        val lost = uncoveredRequired(intArrayOf(a, b))
+                        val pair = if (lost.size == 0) null else findPair(lost, allowSingle = false) { x, y ->
+                            minOf(spacing(x, cap), spacing(y, cap)) + pairScore(x, y) * 1e-3f
+                        }
+                        if (pair != null) {
+                            for (c in pair) add(c)
+                            val after = minOf(spacing(pair[0], cap), spacing(pair[1], cap))
+                            if (after >= before + 2 && haloLitBy(pair) >= haloBefore - torchWorth()) {
+                                accepted++
+                                changed = true
+                                break@outer
+                            }
+                            for (c in pair) remove(c)
+                        }
+                        add(a)
+                        add(b)
                     }
                 }
             }
-            return bestPair
         }
 
-        private fun isBetterPair(score: Float, a: Candidate, b: Candidate, current: PairResult?): Boolean {
-            if (current == null) return true
-            val diff = score - current.score
-            if (diff > SCORE_EPS) return true
-            if (diff < -SCORE_EPS) return false
-            val (a1, a2) = if (compareWorldPos(a, b) <= 0) a to b else b to a
-            val curA = candidates[current.first]
-            val curB = candidates[current.second]
-            val (b1, b2) = if (compareWorldPos(curA, curB) <= 0) curA to curB else curB to curA
-            val cmp1 = compareWorldPos(a1, b1)
-            return if (cmp1 != 0) cmp1 < 0 else compareWorldPos(a2, b2) < 0
+        /** How good a pair just added is: halo it lights, how far apart the two are (up to the reach). */
+        private fun pairScore(a: Int, b: Int): Float {
+            val halo = haloLitBy(intArrayOf(a, b))
+            val apart = minOf(distance(candidates[a], candidates[b]), 2 * reach)
+            return halo * HALO_WEIGHT / 10f + apart * 0.5f + candidates[a].openness + candidates[b].openness
         }
 
-        private fun clumpThreshold(): Int = minOf(maxOf(4, reach / 2 + 1), 8)
+        // ---- Relaxation ----
 
-        private fun nearestChosenDist(c: Candidate, excludeIdx: Int = -1): Int {
-            var nearestDist = Int.MAX_VALUE
-            for (idx in chosen) {
-                if (idx < 0 || idx == excludeIdx || !isChosen[idx]) continue
-                val d = manhattan(c, candidates[idx])
-                if (d < nearestDist) nearestDist = d
-            }
-            return nearestDist
-        }
+        /** Per target: the brightest and second brightest light from chosen torches, and which torch is brightest. */
+        private val best1 = IntArray(targetCount)
+        private val best2 = IntArray(targetCount)
+        private val owner = IntArray(targetCount)
 
-        private fun placementScore(
-            c: Candidate,
-            haloUncovered: Int,
-            minLight: Int,
-            avgLight: Float,
-            extraOther: Candidate?
-        ): Float {
-            var nearestDist = nearestChosenDist(c)
-            if (extraOther != null) {
-                val d = manhattan(c, extraOther)
-                if (d < nearestDist) nearestDist = d
-            }
-            val spacingScore = if (nearestDist == Int.MAX_VALUE) {
-                0f
-            } else {
-                val spacingCap = minOf(reach, 10)
-                val clumpDist = clumpThreshold()
-                val capped = minOf(nearestDist, spacingCap).toFloat()
-                val clumpPenalty = if (nearestDist < clumpDist) (clumpDist - nearestDist) * CLUMP_PENALTY else 0f
-                capped * SPACING_WEIGHT - clumpPenalty
-            }
-            return haloUncovered * HALO_WEIGHT +
-                spacingScore +
-                minLight * MIN_LIGHT_WEIGHT +
-                avgLight * AVG_LIGHT_WEIGHT +
-                c.openness * OPENNESS_WEIGHT +
-                c.latticeScore * LATTICE_WEIGHT
-        }
-
-        private fun countSingleHalo(a: Candidate): Int {
-            var count = 0
-            for (t in a.covers) if (t >= coreTargetCount && coverCount[t] == 0) count++
-            return count
-        }
-
-        private fun countPairHalo(a: Candidate, b: Candidate): Int {
-            val stamp = ++currentStamp
-            var count = 0
-            for (t in a.covers) {
-                if (t >= coreTargetCount && coverCount[t] == 0 && targetStamp[t] != stamp) {
-                    targetStamp[t] = stamp
-                    count++
-                }
-            }
-            for (t in b.covers) {
-                if (t >= coreTargetCount && coverCount[t] == 0 && targetStamp[t] != stamp) {
-                    targetStamp[t] = stamp
-                    count++
-                }
-            }
-            return count
-        }
-
-        private fun countTripleHalo(a: Candidate, b: Candidate, c: Candidate): Int {
-            val stamp = ++currentStamp
-            var count = 0
-            for (t in a.covers) {
-                if (t >= coreTargetCount && coverCount[t] == 0 && targetStamp[t] != stamp) {
-                    targetStamp[t] = stamp
-                    count++
-                }
-            }
-            for (t in b.covers) {
-                if (t >= coreTargetCount && coverCount[t] == 0 && targetStamp[t] != stamp) {
-                    targetStamp[t] = stamp
-                    count++
-                }
-            }
-            for (t in c.covers) {
-                if (t >= coreTargetCount && coverCount[t] == 0 && targetStamp[t] != stamp) {
-                    targetStamp[t] = stamp
-                    count++
-                }
-            }
-            return count
-        }
-
-        private fun collectUncoveredCore(out: IntArrayList, vararg coverArrays: IntArray) {
-            out.clear()
-            val stamp = ++currentStamp
-            for (arr in coverArrays) {
-                for (t in arr) {
-                    if (t < coreTargetCount && coverCount[t] == 0 && targetStamp[t] != stamp) {
-                        targetStamp[t] = stamp
-                        out.add(t)
+        private fun computeBest() {
+            best1.fill(0)
+            best2.fill(0)
+            owner.fill(-1)
+            for (c in chosen) {
+                val cand = candidates[c]
+                for (k in cand.covers.indices) {
+                    val t = cand.covers[k]
+                    val l = cand.lights[k].toInt()
+                    if (l > best1[t] || (l == best1[t] && owner[t] >= 0 && c < owner[t])) {
+                        if (owner[t] != c) best2[t] = best1[t]
+                        best1[t] = l
+                        owner[t] = c
+                    } else if (l > best2[t]) {
+                        best2[t] = l
                     }
                 }
+            }
+        }
+
+        private fun relax() {
+            val lightOf = IntArray(targetCount)
+            val lightStamp = IntArray(targetCount)
+            var lightStampValue = 0
+            val assigned = IntArrayList()
+            for (round in 0 until RELAX_ROUNDS) {
+                var moved = false
+                val order = chosen.filter { !sticky[it] }.sortedWith { a, b -> compareWorldPos(candidates[a], candidates[b]) }
+                for (c in order) {
+                    if (!isChosen[c]) continue
+                    computeBest()
+                    // The floor this torch is the brightest light for, and the light it'd get from the others.
+                    assigned.clear()
+                    var rarest = -1
+                    val cand = candidates[c]
+                    for (k in cand.covers.indices) {
+                        val t = cand.covers[k]
+                        if (owner[t] != c || cand.lights[k] <= best2[t]) continue
+                        assigned.add(t)
+                        if (best2[t] < minLight && (rarest < 0 || index.count(t) < index.count(rarest))) rarest = t
+                    }
+                    if (rarest < 0) continue
+
+                    fun score(option: Candidate): Float {
+                        val ls = ++lightStampValue
+                        for (k in option.covers.indices) {
+                            val t = option.covers[k]
+                            lightStamp[t] = ls
+                            lightOf[t] = option.lights[k].toInt()
+                        }
+                        var minEff = 15
+                        var sum = 0
+                        for (i in 0 until assigned.size) {
+                            val t = assigned[i]
+                            val l = if (lightStamp[t] == ls) lightOf[t] else 0
+                            val eff = maxOf(l, best2[t])
+                            if (eff < minLight) return Float.NEGATIVE_INFINITY
+                            if (eff < minEff) minEff = eff
+                            sum += eff
+                        }
+                        var newHalo = 0
+                        for (t in option.covers) if (!required[t] && best1[t] == 0) newHalo++
+                        return MIN_LIGHT_WEIGHT * minEff + sum.toFloat() / assigned.size +
+                            RELAX_OPENNESS_WEIGHT * option.openness + RELAX_HALO_WEIGHT * newHalo
+                    }
+
+                    val current = score(cand)
+                    var best = c
+                    var bestScore = current
+                    index.forEach(rarest) { o ->
+                        if (isChosen[o]) return@forEach
+                        val option = candidates[o]
+                        val s = score(option)
+                        if (s > bestScore + EPS || (s > bestScore - EPS && best != c && compareWorldPos(option, candidates[best]) < 0)) {
+                            best = o
+                            bestScore = s
+                        }
+                    }
+                    if (best != c && bestScore > current + EPS) {
+                        remove(c)
+                        add(best)
+                        moved = true
+                    }
+                }
+                if (!moved) break
             }
         }
     }
 
-    private fun manhattan(a: Candidate, b: Candidate): Int =
-        abs(a.x - b.x) + abs(a.y - b.y) + abs(a.z - b.z)
+    /**
+     * Taxicab distance from (dx, dz) to the closest point of the Lee lattice spanned by (r, r + 1) and (r + 1, -r)
+     * for reach r. Its diamonds of radius r tile the plane without gaps or overlap (2r² + 2r + 1 blocks each).
+     */
+    internal fun latticeOffset(dx: Int, dz: Int, reach: Int): Int {
+        val r = reach.toLong()
+        val det = (2 * r * r + 2 * r + 1).toDouble()
+        val u = (r * dx + (r + 1) * dz) / det
+        val v = ((r + 1) * dx - r * dz) / det
+        val u0 = kotlin.math.floor(u).toLong()
+        val v0 = kotlin.math.floor(v).toLong()
+        var best = Long.MAX_VALUE
+        for (i in u0..u0 + 1) for (j in v0..v0 + 1) {
+            val px = i * r + j * (r + 1)
+            val pz = i * (r + 1) - j * r
+            best = minOf(best, abs(dx - px) + abs(dz - pz))
+        }
+        return best.toInt()
+    }
+
+    private fun distance(a: Candidate, b: Candidate): Int = abs(a.x - b.x) + abs(a.y - b.y) + abs(a.z - b.z)
 
     private fun compareWorldPos(a: Candidate, b: Candidate): Int {
         if (a.x != b.x) return a.x.compareTo(b.x)
@@ -901,18 +809,10 @@ object TorchOptimizer {
         return a.y.compareTo(b.y)
     }
 
-    private fun isBetter(scoreA: Float, a: Candidate, scoreB: Float, b: Candidate?): Boolean {
-        if (b == null) return true
-        val diff = scoreA - scoreB
-        if (diff > SCORE_EPS) return true
-        if (diff < -SCORE_EPS) return false
-        return compareWorldPos(a, b) < 0
-    }
-
-    /** Flat CSR mapping from each target id to the candidate indices that cover it. */
+    /** Flat CSR mapping from each target id to the candidate indices that light it. */
     private class CoverIndex(candidates: List<Candidate>, targetCount: Int) {
-        val start = IntArray(targetCount + 1)
-        val entries: IntArray
+        private val start = IntArray(targetCount + 1)
+        private val entries: IntArray
 
         init {
             for (candidate in candidates) for (target in candidate.covers) start[target + 1]++
@@ -926,16 +826,13 @@ object TorchOptimizer {
 
         fun count(target: Int): Int = start[target + 1] - start[target]
 
-        fun first(target: Int): Int = entries[start[target]]
-
         inline fun forEach(target: Int, action: (Int) -> Unit) {
             for (k in start[target] until start[target + 1]) action(entries[k])
         }
     }
 
     private class IntArrayList(initialCapacity: Int = 64) {
-        var data = IntArray(initialCapacity)
-            private set
+        private var data = IntArray(initialCapacity)
         var size = 0
             private set
 
@@ -943,6 +840,8 @@ object TorchOptimizer {
             if (size == data.size) data = data.copyOf(size * 2)
             data[size++] = value
         }
+
+        operator fun get(i: Int): Int = data[i]
 
         fun clear() {
             size = 0

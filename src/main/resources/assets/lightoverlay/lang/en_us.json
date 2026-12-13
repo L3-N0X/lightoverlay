@@ -64,7 +64,7 @@
   "lightoverlay.config.suggestion_count": "Suggested Torches",
   "lightoverlay.config.suggestion_count.description": "How many torch spots are shown at once. The plan covers all dark floor in the planning region; these are the spots closest to you around walls, with the first one marked as the next torch.",
   "lightoverlay.config.look_ahead": "Look-Ahead",
-  "lightoverlay.config.look_ahead.description": "How many extra blocks of surrounding terrain the torch helper looks into beyond the core planning area. Higher values give edge torches more context about dark areas further ahead and help plans stay consistent across chunk boundaries.",
+  "lightoverlay.config.look_ahead.description": "How many extra blocks of surrounding terrain the grid torch helper looks into beyond the scan area, so torches at its edge line up with the dark floor further ahead. Smart mode always looks two light reaches ahead and only uses this for how far it looks up and down.",
   "lightoverlay.config.group.grid": "Grid",
   "lightoverlay.config.grid_pattern": "Pattern",
   "lightoverlay.config.grid_pattern.description": "How the grid spots are laid out. The spacing follows from the torch's light level and the minimum light level, so on flat ground every block ends up lit.\n\nDiamond: a tilted lattice whose light diamonds fit together without overlap, the fewest torches possible.\nStaggered rows: rows of torches, every other row shifted by half a gap. Nearly as efficient and easier to follow.\nSquare: a plain square grid, about twice as many torches.",
